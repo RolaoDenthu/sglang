@@ -45,9 +45,12 @@ _MEGA_MOE_INSTANCE: dict = {}
 _is_gfx1250 = is_gfx1250_supported()
 # Large-input protocol slots: one per layer_id; MTP layers take the margin.
 _MEGA_LAYER_SLOT_MARGIN = 8
-# Workaround for ROCm/aiter#7788: EP4 DeepSeek-V4.1-Flash large-input stage1 faults
-# (illegal address) at MTPR 8192 and 16384; re-enable once that kernel is fixed.
-_AITER_LARGE_INPUT_ROUTE = False
+# Off keeps the small-input route alone; it was the workaround for the EP4
+# DeepSeek-V4.1-Flash large-input stage1 fault (illegal address) at MTPR 8192 and
+# 16384 of ROCm/aiter#7788.
+_AITER_LARGE_INPUT_ROUTE = True
+# aiter's default small-input capacities.
+_AITER_SMALL_INPUT_MTPRS = (256, 512)
 # (model_dim, inter_dim, experts) of DeepSeek-V4.1-Flash.
 _FLASH_SHAPE = (5120, 2304, 384)
 
@@ -306,10 +309,13 @@ def _get_or_build_mega_moe(
     extra = {}
     if _routes_per_call(backend.op):
         if _AITER_LARGE_INPUT_ROUTE:
+            # routed builds every fused route the layout and capacity support.
+            extra["routed"] = True
             # Slots cost memory only on a capacity that builds the large-input route.
             extra["large_m_state_slots"] = num_layers + _MEGA_LAYER_SLOT_MARGIN
         else:
-            extra["large_m_enabled"] = False
+            # Unrouted, the pinned capacities build the small-input route alone.
+            extra["small_m_mtprs"] = _AITER_SMALL_INPUT_MTPRS
     # Construction synchronizes the device and barriers every EP rank, so all
     # capacities are built together on the first (eager) call, in the same order
     # on every rank: a capacity first used later could be inside graph capture.
