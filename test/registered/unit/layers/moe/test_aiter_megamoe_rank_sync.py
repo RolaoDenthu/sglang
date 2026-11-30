@@ -209,9 +209,12 @@ def test_routed_aiter_builds_layer_slots_and_preloads(monkeypatch, op, routed, l
         mtpr=8192,
         num_layers=43,
     )
+    assert built[0].get("routed") == (True if routed and large else None)
     assert built[0].get("large_m_state_slots") == (43 + 8 if routed and large else None)
-    # With the large-input route off, a routed build leaves it out explicitly.
-    assert built[0].get("large_m_enabled") == (False if routed and not large else None)
+    # With the large-input route off, the build pins the small-input route alone.
+    assert built[0].get("small_m_mtprs") == (
+        (256, 512) if routed and not large else None
+    )
     # Every built instance loads all its routes' kernels before serving.
     assert len(preloaded) == len(built) == 1
     moe = SimpleNamespace(alt_stream=object(), num_fused_shared_experts=0)
