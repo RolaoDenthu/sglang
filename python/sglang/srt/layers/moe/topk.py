@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import functools
 import logging
 import math
@@ -1891,7 +1892,11 @@ def is_expert_remapping_enabled() -> bool:
     )
 
 
-_megamoe_routing_active = False
+# A context variable, so the mark stays with the call that set it: another thread
+# or task routing a fused-MoE layer meanwhile does not see it.
+_megamoe_routing_active = contextvars.ContextVar(
+    "megamoe_routing_active", default=False
+)
 
 
 @contextlib.contextmanager
@@ -1899,12 +1904,11 @@ def megamoe_routing():
     """Marks the routing of a call that aiter MegaMoE dispatches. Under the megamoe
     backend a layer can still fall back to the fused MoE (rows past the MTPR, layers
     without MegaMoE weights), which must keep in-range ids with zeroed weights."""
-    global _megamoe_routing_active
-    previous, _megamoe_routing_active = _megamoe_routing_active, True
+    token = _megamoe_routing_active.set(True)
     try:
         yield
     finally:
-        _megamoe_routing_active = previous
+        _megamoe_routing_active.reset(token)
 
 
 def megamoe_topk_masks_padded_rows(topk_config: TopKConfig) -> bool:
@@ -1916,7 +1920,7 @@ def megamoe_topk_masks_padded_rows(topk_config: TopKConfig) -> bool:
     return (
         _is_hip
         and not _is_gfx1250
-        and _megamoe_routing_active
+        and _megamoe_routing_active.get()
         and topk_config.shared_experts.num_fused_shared_experts == 0
         and get_moe_a2a_backend().is_megamoe()
         and not is_expert_remapping_enabled()

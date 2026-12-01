@@ -45,14 +45,13 @@ _MEGA_MOE_INSTANCE: dict = {}
 _is_gfx1250 = is_gfx1250_supported()
 # Large-input protocol slots: one per layer_id; MTP layers take the margin.
 _MEGA_LAYER_SLOT_MARGIN = 8
-# Off keeps the small-input route alone; it was the workaround for the EP4
-# DeepSeek-V4.1-Flash large-input stage1 fault (illegal address) at MTPR 8192 and
-# 16384 of ROCm/aiter#7788.
+# On builds every fused route aiter has for the layout and capacity (routed=True).
+# Off pins the small-input route alone: the fallback for a large-input fault such
+# as the EP4 DeepSeek-V4.1-Flash stage1 illegal address at MTPR 8192 and 16384 on
+# ROCm/aiter#7788, which ROCm/aiter#8806 no longer shows.
 _AITER_LARGE_INPUT_ROUTE = True
 # aiter's default small-input capacities.
 _AITER_SMALL_INPUT_MTPRS = (256, 512)
-# (model_dim, inter_dim, experts) of DeepSeek-V4.1-Flash.
-_FLASH_SHAPE = (5120, 2304, 384)
 
 
 @functools.cache
@@ -151,46 +150,38 @@ def _routes_per_call(op_cls) -> bool:
     return "max_tokens" in _forward_params(op_cls)
 
 
-def _row_bound_kwargs(mega, shape, run_tokens: int, mtpr: int) -> dict[str, int]:
+def _row_bound_kwargs(mega, run_tokens: int, mtpr: int) -> dict[str, int]:
     """The source-row count of the widest EP rank, as MegaMoEv2 takes it.
 
     Every rank must plan a call alike, idle ranks with zero rows included, or
     the collective dispatch hangs. aiter takes the bound as ``max_tokens``,
-    which picks the route (small-input, large-input or staged) for every
-    shape, or in older builds as ``config_tokens``, which picks the
-    DeepSeek-V4.1-Flash tuning bucket. Builds with neither, and prefill CP,
-    whose DP counts are not per-rank rows, keep aiter's per-call default.
+    which picks the route (small-input, large-input or staged). Builds without
+    it, and prefill CP, whose DP counts are not per-rank rows, keep aiter's
+    per-call default.
     ``max_tokens`` is the gathered DP max alone: a rank whose own rows exceed it
     makes aiter raise rather than plan a route its peers do not. A graph capture
     passes it only for the small-input route; the large-input route is never
     captured.
     """
-    params = _forward_params(type(mega))
-    if "max_tokens" in params:
-        name = "max_tokens"
-    elif "config_tokens" in params and shape == _FLASH_SHAPE:
-        name = "config_tokens"
-    else:
-        return {}
-    if is_dsa_enable_prefill_cp():
+    if not _routes_per_call(type(mega)) or is_dsa_enable_prefill_cp():
         return {}
     # The DP counts include graph padding; without them (attention TP) every
     # rank runs the same rows.
     global_num_tokens = get_dp_global_num_tokens()
     tokens = max(global_num_tokens) if global_num_tokens else run_tokens
-    if name == "max_tokens":
-        rows = min(tokens, mtpr)
-        if rows <= 0 or (
-            torch.cuda.is_current_stream_capturing() and rows > mega.small_m_mtpr
-        ):
-            return {}
-        return {name: rows}
-    return {name: min(max(tokens, run_tokens, 1), mtpr)}
+    rows = min(tokens, mtpr)
+    if rows <= 0 or (
+        torch.cuda.is_current_stream_capturing() and rows > mega.small_m_mtpr
+    ):
+        return {}
+    return {"max_tokens": rows}
 
 
 def _select_layer_slot(mega, layer_id: int) -> None:
     """Point a shared instance's large-input route at this layer's protocol slot."""
-    if mega.large_m_available:
+    # Only a build that routes per call was sized with a slot per layer; older aiter
+    # builds hold a single slot, or have no large-input route at all.
+    if _routes_per_call(type(mega)) and mega.large_m_available:
         mega.select_layer_state(layer_id)
 
 
@@ -316,6 +307,11 @@ def _get_or_build_mega_moe(
         else:
             # Unrouted, the pinned capacities build the small-input route alone.
             extra["small_m_mtprs"] = _AITER_SMALL_INPUT_MTPRS
+    else:
+        logger.warning(
+            "Aiter MegaMoE: MegaMoEV2.forward takes no max_tokens here (it does "
+            "from ROCm/aiter#7788 on), so every call runs the staged route"
+        )
     # Construction synchronizes the device and barriers every EP rank, so all
     # capacities are built together on the first (eager) call, in the same order
     # on every rank: a capacity first used later could be inside graph capture.
@@ -459,11 +455,12 @@ def forward_mega_moe(
 ) -> torch.Tensor:
     num_tokens = hidden_states.shape[0]
     if _is_gfx1250:
-        # MegaMoEGfx1250 has no fused small-/large-input route.
+        # MegaMoEGfx1250 has no fused small-/large-input route to plan.
+        plan = None
         fused_route = False
     else:
-        mega, _, forward_kwargs = _mega_call_plan(moe, num_tokens, forward_batch)
-        fused_route = _takes_fused_route(mega, forward_kwargs)
+        plan = _mega_call_plan(moe, num_tokens, forward_batch)
+        fused_route = _takes_fused_route(plan[0], plan[2])
     overlap = _should_overlap_shared_and_routed(
         moe, num_tokens, fused_route=fused_route
     )
@@ -477,7 +474,9 @@ def forward_mega_moe(
         stream_context = nullcontext()
 
     with stream_context:
-        output = _run_mega_routed(moe, hidden_states, forward_batch, input_ids_global)
+        output = _run_mega_routed(
+            moe, hidden_states, forward_batch, input_ids_global, plan
+        )
     if overlap:
         current_stream.wait_stream(moe.alt_stream)
     if shared_output is not None:
@@ -522,9 +521,7 @@ def _mega_call_plan(moe: DeepseekV2MoE, num_rows: int, forward_batch):
         mtpr=selected_mtpr,
         num_layers=moe.config.num_hidden_layers,
     )
-    forward_kwargs = _row_bound_kwargs(
-        mega, (hidden_size, inter_dim, experts), num_rows, selected_mtpr
-    )
+    forward_kwargs = _row_bound_kwargs(mega, num_rows, selected_mtpr)
     return mega, selected_mtpr, forward_kwargs
 
 
@@ -533,7 +530,9 @@ def _run_mega_routed(
     hidden_states: torch.Tensor,
     forward_batch: ForwardBatch | None,
     input_ids_global: torch.Tensor | None,
+    plan: tuple | None = None,
 ) -> torch.Tensor:
+    """``plan`` is the caller's _mega_call_plan of these rows, when it made one."""
     num_tokens = hidden_states.shape[0]
     hidden_size = moe.config.hidden_size
     topk = moe.config.num_experts_per_tok + moe.num_fused_shared_experts
@@ -634,7 +633,7 @@ def _run_mega_routed(
             ),
         )[:num_tokens]
     else:
-        mega, selected_mtpr, forward_kwargs = _mega_call_plan(
+        mega, selected_mtpr, forward_kwargs = plan or _mega_call_plan(
             moe, x_in.shape[0], forward_batch
         )
         assert x_in.shape[0] <= selected_mtpr, (

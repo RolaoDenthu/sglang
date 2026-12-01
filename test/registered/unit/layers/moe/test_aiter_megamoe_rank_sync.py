@@ -23,18 +23,12 @@ class _TakesMaxTokens:
         pass
 
 
-class _TakesConfigTokens:
-    def forward(self, x, wts, ids, *, slice_output=True, config_tokens=None):
-        pass
-
-
 class _NoRowBound:
     def forward(self, x, wts, ids, *, slice_output=True):
         pass
 
 
 _FLASH = (5120, 2304, 384)
-_PRO = (7168, 3072, 384)
 _MEGA = "sglang.srt.layers.moe.mega_moe_flydsl"
 
 
@@ -43,36 +37,31 @@ def no_prefill_cp(monkeypatch):
     monkeypatch.setattr(f"{_MEGA}.is_dsa_enable_prefill_cp", lambda: False)
 
 
-@pytest.mark.parametrize("shape", [_FLASH, _PRO])
-def test_ranks_pass_the_widest_source_rank_as_max_tokens(
-    monkeypatch, no_prefill_cp, shape
-):
+def test_ranks_pass_the_widest_source_rank_as_max_tokens(monkeypatch, no_prefill_cp):
     path = f"{_MEGA}.get_dp_global_num_tokens"
     # Busy ranks, an idle rank with zero rows, and the MTPR clamp.
     monkeypatch.setattr(path, lambda: [16384, 10542, 0, 16384])
     for run_tokens in (16384, 10542, 0):
-        assert _row_bound_kwargs(_TakesMaxTokens(), shape, run_tokens, 16384) == {
+        assert _row_bound_kwargs(_TakesMaxTokens(), run_tokens, 16384) == {
             "max_tokens": 16384
         }
-    assert _row_bound_kwargs(_TakesMaxTokens(), shape, 0, 8192) == {"max_tokens": 8192}
+    assert _row_bound_kwargs(_TakesMaxTokens(), 0, 8192) == {"max_tokens": 8192}
     # Without synced DP counts every rank runs the same rows.
     monkeypatch.setattr(path, lambda: None)
-    assert _row_bound_kwargs(_TakesMaxTokens(), shape, 64, 512) == {"max_tokens": 64}
+    assert _row_bound_kwargs(_TakesMaxTokens(), 64, 512) == {"max_tokens": 64}
 
 
-def test_older_aiter_passes_config_tokens_for_flash_only(monkeypatch, no_prefill_cp):
+def test_aiter_without_max_tokens_keeps_the_per_call_default(
+    monkeypatch, no_prefill_cp
+):
     monkeypatch.setattr(f"{_MEGA}.get_dp_global_num_tokens", lambda: [300, 0])
-    assert _row_bound_kwargs(_TakesConfigTokens(), _FLASH, 0, 512) == {
-        "config_tokens": 300
-    }
-    assert _row_bound_kwargs(_TakesConfigTokens(), _PRO, 0, 512) == {}
-    assert _row_bound_kwargs(_NoRowBound(), _FLASH, 0, 512) == {}
+    assert _row_bound_kwargs(_NoRowBound(), 0, 512) == {}
 
 
 def test_prefill_cp_keeps_the_per_call_default(monkeypatch):
     monkeypatch.setattr(f"{_MEGA}.is_dsa_enable_prefill_cp", lambda: True)
     monkeypatch.setattr(f"{_MEGA}.get_dp_global_num_tokens", lambda: [300, 0])
-    assert _row_bound_kwargs(_TakesMaxTokens(), _FLASH, 0, 512) == {}
+    assert _row_bound_kwargs(_TakesMaxTokens(), 0, 512) == {}
 
 
 def test_idle_flash_rank_enters_with_the_widest_rank_bound(monkeypatch, no_prefill_cp):
@@ -115,29 +104,50 @@ def test_graph_capture_passes_max_tokens_only_for_the_small_input_route(
 ):
     monkeypatch.setattr(f"{_MEGA}.get_dp_global_num_tokens", lambda: [600, 0])
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
-    assert _row_bound_kwargs(_TakesMaxTokens(), _FLASH, 0, 8192) == {}
+    assert _row_bound_kwargs(_TakesMaxTokens(), 0, 8192) == {}
     monkeypatch.setattr(f"{_MEGA}.get_dp_global_num_tokens", lambda: [512, 0])
-    assert _row_bound_kwargs(_TakesMaxTokens(), _FLASH, 0, 8192) == {"max_tokens": 512}
+    assert _row_bound_kwargs(_TakesMaxTokens(), 0, 8192) == {"max_tokens": 512}
 
 
 def test_all_idle_ranks_keep_the_staged_route(monkeypatch, no_prefill_cp):
     monkeypatch.setattr(f"{_MEGA}.get_dp_global_num_tokens", lambda: [0, 0])
-    assert _row_bound_kwargs(_TakesMaxTokens(), _FLASH, 0, 8192) == {}
+    assert _row_bound_kwargs(_TakesMaxTokens(), 0, 8192) == {}
 
 
 def test_each_layer_selects_its_layer_id_as_large_input_slot():
     import sglang.srt.layers.moe.mega_moe_flydsl as mega
 
     selected = []
-    op = SimpleNamespace(large_m_available=True, select_layer_state=selected.append)
+
+    class Large(_TakesMaxTokens):
+        large_m_available = True
+
+        def select_layer_state(self, slot):
+            selected.append(slot)
+
+    class Staged(_TakesMaxTokens):
+        def select_layer_state(self, slot):
+            pytest.fail("no large-input route")
+
     for layer_id in (3, 7, 3):
-        mega._select_layer_slot(op, layer_id)
+        mega._select_layer_slot(Large(), layer_id)
     assert selected == [3, 7, 3]
-    staged = SimpleNamespace(
-        large_m_available=False,
-        select_layer_state=lambda slot: pytest.fail("no large-input route"),
-    )
-    mega._select_layer_slot(staged, 7)
+    mega._select_layer_slot(Staged(), 7)
+
+
+def test_older_aiter_keeps_its_single_large_input_slot():
+    import sglang.srt.layers.moe.mega_moe_flydsl as mega
+
+    class OneSlot(_NoRowBound):
+        # Built from AITER_MEGA_LARGE_M with the default single slot.
+        large_m_available = True
+
+        def select_layer_state(self, slot):
+            pytest.fail("the instance was not built with a slot per layer")
+
+    mega._select_layer_slot(OneSlot(), 7)
+    # Before the large-input route there is no large_m_available to read.
+    mega._select_layer_slot(_NoRowBound(), 7)
 
 
 def test_max_tokens_is_the_dp_max_even_when_local_rows_exceed_it(
@@ -145,9 +155,7 @@ def test_max_tokens_is_the_dp_max_even_when_local_rows_exceed_it(
 ):
     monkeypatch.setattr(f"{_MEGA}.get_dp_global_num_tokens", lambda: [300, 200])
     # Every rank passes the same bound; aiter refuses the inconsistent rank.
-    assert _row_bound_kwargs(_TakesMaxTokens(), _FLASH, 400, 8192) == {
-        "max_tokens": 300
-    }
+    assert _row_bound_kwargs(_TakesMaxTokens(), 400, 8192) == {"max_tokens": 300}
 
 
 @pytest.mark.parametrize(
@@ -302,7 +310,7 @@ def test_mega_routed_takes_the_decode_router_and_fills_only_unmasked_rows(
 
         def __call__(self, hidden_states, router_logits, **kwargs):
             seen["topk_kwargs"] = kwargs
-            seen["in_mega"] = topk_module._megamoe_routing_active
+            seen["in_mega"] = topk_module._megamoe_routing_active.get()
             return SimpleNamespace(
                 topk_ids=torch.zeros(4, 6, dtype=torch.int32),
                 topk_weights=torch.ones(4, 6),
@@ -346,14 +354,24 @@ def test_mega_routed_takes_the_decode_router_and_fills_only_unmasked_rows(
     )
     mega._run_mega_routed(moe, torch.zeros(4, _FLASH[0]), None, "ids")
     assert seen["fused_gate"]
-    assert seen["in_mega"] and not topk_module._megamoe_routing_active
+    assert seen["in_mega"] and not topk_module._megamoe_routing_active.get()
     assert seen["topk_kwargs"]["router_logits_partials"] is partials
     assert seen["fill"] == (_FLASH[2] if filled else None)
 
 
-@pytest.mark.parametrize("hip, expected", [(True, True), (False, False)])
-def test_hip_megamoe_syncs_every_dp_count_under_dp_lm_head(monkeypatch, hip, expected):
-    """Without the full DP vector, each aiter MegaMoE rank would pass its own row
+@pytest.mark.parametrize(
+    "hip, gfx1250, expected",
+    [
+        (True, False, True),
+        # MegaMoEGfx1250 plans no route from the DP counts.
+        (True, True, False),
+        (False, False, False),
+    ],
+)
+def test_hip_megamoe_syncs_every_dp_count_under_dp_lm_head(
+    monkeypatch, hip, gfx1250, expected
+):
+    """Without the full DP vector, each aiter MegaMoEv2 rank would pass its own row
     count as max_tokens and ranks would plan different routes."""
     from sglang.srt.layers import dp_attention
 
@@ -365,6 +383,7 @@ def test_hip_megamoe_syncs_every_dp_count_under_dp_lm_head(monkeypatch, hip, exp
         tp_size=4,
     )
     monkeypatch.setattr(dp_attention, "_is_hip", hip)
+    monkeypatch.setattr(dp_attention, "_is_gfx1250", gfx1250)
     monkeypatch.setattr(dp_attention, "get_parallel", lambda: parallel)
     monkeypatch.setattr(
         dp_attention,
