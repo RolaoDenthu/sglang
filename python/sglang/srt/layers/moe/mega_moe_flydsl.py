@@ -47,7 +47,9 @@ _MEGA_MOE_INSTANCE: dict = {}
 _is_gfx1250 = is_gfx1250_supported()
 # The row counts each MegaMoEv2 instance's decode-step graphs were captured with.
 _DECODE_GRAPH_ROWS: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
-# Large-input protocol slots: one per layer_id; MTP layers take the margin.
+# Large-input protocol slots: one per layer of the target stack, then this many for
+# the layers of a same-shape MTP stack, which shares the target's instance
+# (_layer_slot).
 _MEGA_LAYER_SLOT_MARGIN = 8
 # On builds every fused route aiter has for the layout and capacity (routed=True).
 # Off pins the small-input route alone: the fallback for a large-input fault such
@@ -209,12 +211,20 @@ def _row_bound_kwargs(
     return {"max_tokens": rows}
 
 
-def _select_layer_slot(mega, layer_id: int) -> None:
-    """Point a shared instance's large-input route at this layer's protocol slot."""
+def _layer_slot(moe) -> int:
+    """This layer's large-input protocol slot: its layer_id, and past the target
+    stack's slots for a layer of an MTP stack, whose layer_ids restart at 0."""
+    if moe.is_nextn:
+        return moe.config.num_hidden_layers + moe.layer_id
+    return moe.layer_id
+
+
+def _select_layer_slot(mega, slot: int) -> None:
+    """Point a shared instance's large-input route at a layer's protocol slot."""
     # Only a build that routes per call was sized with a slot per layer; older aiter
     # builds hold a single slot, or have no large-input route at all.
     if _routes_per_call(type(mega)) and mega.large_m_available:
-        mega.select_layer_state(layer_id)
+        mega.select_layer_state(slot)
 
 
 def _takes_fused_route(mega, forward_kwargs: dict[str, int]) -> bool:
@@ -675,7 +685,7 @@ def _run_mega_routed(
             f"Aiter MegaMoE local tokens {x_in.shape[0]} exceed MTPR {selected_mtpr}"
         )
         _swap_layer_weights(mega, moe.experts)
-        _select_layer_slot(mega, moe.layer_id)
+        _select_layer_slot(mega, _layer_slot(moe))
         output = mega.forward(
             x_in, topk_weights, topk_ids, slice_output=False, **forward_kwargs
         )[:num_tokens]

@@ -94,6 +94,7 @@ def test_idle_flash_rank_enters_with_the_widest_rank_bound(monkeypatch, no_prefi
         routed_scaling_factor=1.0,
         routed_scaling_factor_fused_in_topk=True,
         layer_id=0,
+        is_nextn=False,
     )
     mega._run_mega_routed(moe, torch.zeros(0, _FLASH[0]), None, None)
     assert seen == {"rows": 0, "max_tokens": 16384}
@@ -136,6 +137,18 @@ def test_each_layer_selects_its_layer_id_as_large_input_slot():
         mega._select_layer_slot(Large(), layer_id)
     assert selected == [3, 7, 3]
     mega._select_layer_slot(Staged(), 7)
+
+
+def test_mtp_layer_takes_a_slot_past_the_target_stack():
+    import sglang.srt.layers.moe.mega_moe_flydsl as mega
+
+    config = SimpleNamespace(num_hidden_layers=43)
+    target = SimpleNamespace(config=config, layer_id=0, is_nextn=False)
+    mtp = SimpleNamespace(config=config, layer_id=0, is_nextn=True)
+    assert mega._layer_slot(target) == 0
+    assert mega._layer_slot(mtp) == 43
+    # Within the slots the instance is built with.
+    assert mega._layer_slot(mtp) < 43 + mega._MEGA_LAYER_SLOT_MARGIN
 
 
 def test_older_aiter_keeps_its_single_large_input_slot():
@@ -351,6 +364,7 @@ def test_mega_routed_takes_the_decode_router_and_fills_only_unmasked_rows(
         routed_scaling_factor=1.0,
         routed_scaling_factor_fused_in_topk=True,
         layer_id=0,
+        is_nextn=False,
         is_hash=is_hash,
         gate=SimpleNamespace(),
         topk=Router(),

@@ -86,6 +86,7 @@ class TestAiterMegaMoeVisionRouting(CustomTestCase):
             is_hash=False,
             num_fused_shared_experts=fused_shared,
             layer_id=0,
+            is_nextn=False,
             routed_scaling_factor=2.0,
             routed_scaling_factor_fused_in_topk=scale_in_topk,
         )

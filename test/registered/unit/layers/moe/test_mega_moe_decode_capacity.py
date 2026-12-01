@@ -149,6 +149,7 @@ def runtime(monkeypatch):
             is_hash=False,
             # The last layer: its large-input slot exists only if the build sized them.
             layer_id=NUM_LAYERS - 1,
+            is_nextn=False,
             routed_scaling_factor=1.0,
             routed_scaling_factor_fused_in_topk=True,
         )
