@@ -4849,8 +4849,11 @@ def _v41_vision_a2a_supported() -> bool:
         return True
     if not backend.is_megamoe():
         return False
-    # aiter MegaMoEv2 routes vision tokens on ROCm, but not under prefill CP.
-    return _is_cuda or (_is_hip and get_parallel().attn_cp_size == 1)
+    # aiter MegaMoEv2 routes vision tokens on ROCm, but not under prefill CP;
+    # MegaMoEGfx1250 does not route them.
+    return _is_cuda or (
+        _is_hip and not _is_gfx1250_supported and get_parallel().attn_cp_size == 1
+    )
 
 
 class DeepseekV4ForCausalLM(
