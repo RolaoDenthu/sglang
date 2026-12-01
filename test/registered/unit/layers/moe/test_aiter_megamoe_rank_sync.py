@@ -99,14 +99,17 @@ def test_idle_flash_rank_enters_with_the_widest_rank_bound(monkeypatch, no_prefi
     assert seen == {"rows": 0, "max_tokens": 16384}
 
 
-def test_graph_capture_passes_max_tokens_only_for_the_small_input_route(
-    monkeypatch, no_prefill_cp
-):
-    monkeypatch.setattr(f"{_MEGA}.get_dp_global_num_tokens", lambda: [600, 0])
-    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
-    assert _row_bound_kwargs(_TakesMaxTokens(), 0, 8192) == {}
-    monkeypatch.setattr(f"{_MEGA}.get_dp_global_num_tokens", lambda: [512, 0])
-    assert _row_bound_kwargs(_TakesMaxTokens(), 0, 8192) == {"max_tokens": 512}
+def test_graph_capture_passes_max_tokens_as_eager_does(monkeypatch, no_prefill_cp):
+    # The route follows from the rows alone, so a capture and its eager warmup
+    # plan the same one, large-input included.
+    for capturing in (False, True):
+        monkeypatch.setattr(
+            torch.cuda, "is_current_stream_capturing", lambda: capturing
+        )
+        monkeypatch.setattr(f"{_MEGA}.get_dp_global_num_tokens", lambda: [600, 0])
+        assert _row_bound_kwargs(_TakesMaxTokens(), 0, 8192) == {"max_tokens": 600}
+        monkeypatch.setattr(f"{_MEGA}.get_dp_global_num_tokens", lambda: [512, 0])
+        assert _row_bound_kwargs(_TakesMaxTokens(), 0, 8192) == {"max_tokens": 512}
 
 
 def test_all_idle_ranks_keep_the_staged_route(monkeypatch, no_prefill_cp):

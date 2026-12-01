@@ -4,9 +4,11 @@
 
 from __future__ import annotations
 
+import bisect
 import functools
 import inspect
 import logging
+import weakref
 from contextlib import nullcontext
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
@@ -43,6 +45,8 @@ logger = logging.getLogger(__name__)
 _MORI_SHMEM_READY = False
 _MEGA_MOE_INSTANCE: dict = {}
 _is_gfx1250 = is_gfx1250_supported()
+# The row counts each MegaMoEv2 instance's decode-step graphs were captured with.
+_DECODE_GRAPH_ROWS: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 # Large-input protocol slots: one per layer_id; MTP layers take the margin.
 _MEGA_LAYER_SLOT_MARGIN = 8
 # On builds every fused route aiter has for the layout and capacity (routed=True).
@@ -122,6 +126,19 @@ def _is_decode_step_mode(forward_batch: ForwardBatch | None) -> bool:
     )
 
 
+def _is_decode_step(forward_batch: ForwardBatch | None) -> bool:
+    """Whether no DP rank extends in this forward's step: the steps a decode graph
+    replays. Every EP rank answers alike, replaying a graph or running eagerly."""
+    if not _is_decode_step_mode(forward_batch):
+        return False
+    if get_is_capture_mode():
+        # Decode-step graphs replay only when no DP rank extends
+        # (can_run_decode_cuda_graph is min-reduced over the group).
+        return True
+    # is_extend_in_batch is max-reduced over the DP group.
+    return not get_is_extend_in_batch()
+
+
 def _select_mtpr(forward_batch: ForwardBatch | None) -> int:
     """The capacity this forward runs with; every EP rank must pick the same one.
 
@@ -130,14 +147,9 @@ def _select_mtpr(forward_batch: ForwardBatch | None) -> int:
     """
     mtpr = _mtpr()
     decode_mtpr = _decode_mtpr()
-    if not decode_mtpr or not _is_decode_step_mode(forward_batch):
-        return mtpr
-    if get_is_capture_mode():
-        # Decode-step graphs replay only when no DP rank extends
-        # (can_run_decode_cuda_graph is min-reduced over the group).
+    if decode_mtpr and _is_decode_step(forward_batch):
         return decode_mtpr
-    # is_extend_in_batch is max-reduced over the DP group.
-    return mtpr if get_is_extend_in_batch() else decode_mtpr
+    return mtpr
 
 
 @functools.cache
@@ -150,7 +162,25 @@ def _routes_per_call(op_cls) -> bool:
     return "max_tokens" in _forward_params(op_cls)
 
 
-def _row_bound_kwargs(mega, run_tokens: int, mtpr: int) -> dict[str, int]:
+def _decode_graph_rows(mega, rows: int) -> int:
+    """The rows the decode graph covering ``rows`` was captured with.
+
+    A capture records its rows. An eager decode step takes the smallest recorded
+    count covering the DP max, which is the bucket a peer replays for that max.
+    Rows no graph covers stay as they are: every rank then runs eagerly.
+    """
+    buckets = _DECODE_GRAPH_ROWS.setdefault(mega, [])
+    if get_is_capture_mode():
+        if rows not in buckets:
+            bisect.insort(buckets, rows)
+        return rows
+    index = bisect.bisect_left(buckets, rows)
+    return buckets[index] if index < len(buckets) else rows
+
+
+def _row_bound_kwargs(
+    mega, run_tokens: int, mtpr: int, *, decode_step: bool = False
+) -> dict[str, int]:
     """The source-row count of the widest EP rank, as MegaMoEv2 takes it.
 
     Every rank must plan a call alike, idle ranks with zero rows included, or
@@ -159,9 +189,11 @@ def _row_bound_kwargs(mega, run_tokens: int, mtpr: int) -> dict[str, int]:
     it, and prefill CP, whose DP counts are not per-rank rows, keep aiter's
     per-call default.
     ``max_tokens`` is the gathered DP max alone: a rank whose own rows exceed it
-    makes aiter raise rather than plan a route its peers do not. A graph capture
-    passes it only for the small-input route; the large-input route is never
-    captured.
+    makes aiter raise rather than plan a route its peers do not.
+    A decode graph bakes the route of its bucket, and a rank can run eagerly
+    beside peers that replay one. So a decode step (``decode_step``) plans from
+    its graph bucket's rows on either path; the route follows from the rows
+    alone, captured or eager.
     """
     if not _routes_per_call(type(mega)) or is_dsa_enable_prefill_cp():
         return {}
@@ -170,10 +202,10 @@ def _row_bound_kwargs(mega, run_tokens: int, mtpr: int) -> dict[str, int]:
     global_num_tokens = get_dp_global_num_tokens()
     tokens = max(global_num_tokens) if global_num_tokens else run_tokens
     rows = min(tokens, mtpr)
-    if rows <= 0 or (
-        torch.cuda.is_current_stream_capturing() and rows > mega.small_m_mtpr
-    ):
+    if rows <= 0:
         return {}
+    if decode_step:
+        rows = _decode_graph_rows(mega, rows)
     return {"max_tokens": rows}
 
 
@@ -190,7 +222,8 @@ def _takes_fused_route(mega, forward_kwargs: dict[str, int]) -> bool:
     max_tokens = forward_kwargs.get("max_tokens")
     if max_tokens is None:
         return False
-    # route_for: small capacities up to small_m_mtpr, the large route from 513 rows.
+    # route_for: a small capacity that covers max_tokens, else the large route when
+    # it is built, else staged.
     return max_tokens <= mega.small_m_mtpr or mega.large_m_available
 
 
@@ -521,7 +554,9 @@ def _mega_call_plan(moe: DeepseekV2MoE, num_rows: int, forward_batch):
         mtpr=selected_mtpr,
         num_layers=moe.config.num_hidden_layers,
     )
-    forward_kwargs = _row_bound_kwargs(mega, num_rows, selected_mtpr)
+    forward_kwargs = _row_bound_kwargs(
+        mega, num_rows, selected_mtpr, decode_step=_is_decode_step(forward_batch)
+    )
     return mega, selected_mtpr, forward_kwargs
 
 

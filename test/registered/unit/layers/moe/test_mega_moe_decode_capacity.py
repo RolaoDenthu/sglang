@@ -50,6 +50,7 @@ def runtime(monkeypatch):
         events=[],
         instances={},
         source_shapes=[],
+        bounds=[],
     )
     monkeypatch.setenv("SGLANG_AMD_FLYDSL_MEGA_MOE_MTPR", str(LARGE))
     monkeypatch.setenv("SGLANG_AMD_FLYDSL_MEGA_MOE_DECODE_MTPR", str(DECODE))
@@ -105,6 +106,7 @@ def runtime(monkeypatch):
             assert max_tokens is None or x.shape[0] <= max_tokens <= self.capacity
             state.events.append(("forward", self.rank, self.capacity))
             state.source_shapes.append((x.shape, weights.shape, ids.shape))
+            state.bounds.append(max_tokens)
             return torch.full_like(x, self.capacity)
 
     monkeypatch.setattr(
@@ -234,6 +236,33 @@ def test_an_extend_on_any_rank_moves_the_step_to_the_large_capacity(runtime):
     for kwargs in step[1:]:
         kwargs["extend"] = True
     assert _run_step(runtime, step) == [LARGE] * len(step)
+
+
+def test_eager_decode_step_plans_the_route_its_graph_bucket_took(runtime, monkeypatch):
+    # A rank can run eagerly beside peers that replay a graph. The graph took the
+    # route of its bucket's rows, which pad the DP max, so the eager rank plans
+    # from that bucket rather than from the DP max.
+    monkeypatch.setenv("SGLANG_AMD_FLYDSL_MEGA_MOE_DECODE_MTPR", "1024")
+    verify = ForwardMode.TARGET_VERIFY
+    for bucket in (240, 384, 768):
+        runtime.run(bucket, [bucket] * 2, mode=verify, capture=True)
+    # The small-input capacities 256 and 512, then the large-input route.
+    assert runtime.bounds == [240, 384, 768]
+
+    runtime.bounds.clear()
+    # A DP max of 250 replays the 384-row graph: capacity 512, not 256.
+    runtime.run(250, [250, 100], mode=verify)
+    # A DP max of 510 replays the 768-row graph: large-input, not small-input.
+    runtime.run(510, [510, 0], mode=verify)
+    # No graph covers 900 rows, so every rank is eager and plans the DP max.
+    runtime.run(900, [900, 0], mode=verify)
+    assert runtime.bounds == [384, 768, 900]
+    assert _forwarded(runtime)[-3:] == [1024] * 3
+
+    runtime.bounds.clear()
+    # With an extend in the step no decode graph replays: the DP max plans the route.
+    runtime.run(250, [250, 4096], mode=verify, extend=True)
+    assert runtime.bounds == [4096]
 
 
 @pytest.mark.parametrize("rank_sync", ["0", "1"])

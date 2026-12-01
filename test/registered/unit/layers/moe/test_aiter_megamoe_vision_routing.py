@@ -16,6 +16,7 @@ maybe_stub_sgl_kernel()
 from sglang.srt.layers.moe import MoeA2ABackend, mega_moe_flydsl
 from sglang.srt.layers.moe import topk as topk_module
 from sglang.srt.layers.moe.topk import TopKConfig
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_context, get_flags, get_parallel
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
@@ -93,7 +94,7 @@ class TestAiterMegaMoeVisionRouting(CustomTestCase):
     def _batch(*, extend=True, images=True):
         return SimpleNamespace(
             num_token_non_padded=torch.tensor(2, dtype=torch.int32),
-            forward_mode=SimpleNamespace(is_extend=lambda: extend),
+            forward_mode=ForwardMode.EXTEND if extend else ForwardMode.DECODE,
             contains_image_inputs=lambda: images,
         )
 
