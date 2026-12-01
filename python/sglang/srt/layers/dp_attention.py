@@ -37,7 +37,13 @@ from sglang.srt.runtime_context import (
     get_spec,
     get_stream,
 )
-from sglang.srt.utils import get_bool_env_var, is_cpu, is_hip, is_xpu
+from sglang.srt.utils import (
+    get_bool_env_var,
+    is_cpu,
+    is_gfx1250_supported,
+    is_hip,
+    is_xpu,
+)
 from sglang.srt.utils.common import ceil_align
 
 if is_xpu():
@@ -156,6 +162,7 @@ def update_dp_attention_post_scale(new_dp_size: int, new_dp_rank: int):
 
 
 _is_hip = is_hip()
+_is_gfx1250 = is_gfx1250_supported()
 _USE_ROCM700A_WA = _is_hip and get_bool_env_var("SGLANG_USE_ROCM700A")
 _is_cpu = is_cpu()
 
@@ -1412,10 +1419,11 @@ def require_mlp_tp_gather(*, moe_a2a_backend=None):
             # bucket on every EP rank. As for FlashInfer A2A above, this only
             # enables DP-count bookkeeping; expert inputs remain local.
             return True
-        elif _is_hip and moe_a2a_backend.is_megamoe():
+        elif _is_hip and not _is_gfx1250 and moe_a2a_backend.is_megamoe():
             # Aiter MegaMoEv2 ranks pick their route from the widest rank's rows, so
             # each needs every DP count. Expert inputs stay local, but graph buckets
             # align to the widest rank and gathered buffers are sized for the group.
+            # MegaMoEGfx1250 plans no route and keeps the rule below.
             return True
         elif moe_a2a_backend.is_mori() and envs.SGLANG_MORI_RECV_BOUND.get():
             # Same bookkeeping, for the same reason. Bounding mori's receive

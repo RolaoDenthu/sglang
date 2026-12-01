@@ -251,7 +251,7 @@ class TestDecoderReplayDpAdmission(CustomTestCase):
     """Decoder SWA bounded replay under attention DP needs every rank's late-layer
     row count wired into the MoE path, which TP MoE and MegaMoE have."""
 
-    def _validate(self, *, platform, a2a, replay=True):
+    def _validate(self, *, platform, a2a, replay=True, gfx1250=False):
         view = SimpleNamespace(
             dsv4_attn_backend="dsv4",
             cuda_graph_config=SimpleNamespace(
@@ -288,6 +288,9 @@ class TestDecoderReplayDpAdmission(CustomTestCase):
                 deepseek_v4_hook, "model_config_of", return_value=model_config
             ),
             patch.object(deepseek_v4_hook, "declare_resolution") as declare,
+            patch.object(
+                deepseek_v4_hook, "is_gfx1250_supported", return_value=gfx1250
+            ),
             patch(
                 "sglang.srt.layers.attention.dsv4.unified_kv_gate.is_unified_kv_triton",
                 return_value=False,
@@ -311,6 +314,21 @@ class TestDecoderReplayDpAdmission(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "DP attention other than"):
             self._validate(platform="rocm", a2a="mori")
         self.assertFalse(self._validate(platform="rocm", a2a="mori", replay=None))
+
+    def test_gfx1250_megamoe_refuses_dp(self):
+        # MegaMoEGfx1250 does not gather every DP count the way MegaMoEv2 does.
+        with self.assertRaisesRegex(ValueError, "DP attention other than"):
+            self._validate(platform="rocm", a2a="megamoe", gfx1250=True)
+        self.assertFalse(
+            self._validate(platform="rocm", a2a="megamoe", replay=None, gfx1250=True)
+        )
+        self.assertTrue(
+            self._validate(platform="rocm", a2a="none", replay=None, gfx1250=True)
+        )
+        # The arch of the launching host says nothing about a CUDA platform.
+        self.assertTrue(
+            self._validate(platform="cuda", a2a="megamoe", replay=None, gfx1250=True)
+        )
 
 
 class TestDSV4LateLayerTailLowRatioRows(CustomTestCase):
