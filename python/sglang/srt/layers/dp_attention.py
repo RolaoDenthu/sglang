@@ -1373,6 +1373,12 @@ def attn_tp_all_gather(output_list: List[torch.Tensor], input: torch.Tensor):
     )
 
 
+def aiter_megamoe_routes_by_dp_rows(moe_a2a_backend) -> bool:
+    """Whether MegaMoE is aiter MegaMoEv2 (ROCm, not gfx1250), whose ranks pick the
+    route of a call from the widest DP rank's rows. MegaMoEGfx1250 plans no route."""
+    return _is_hip and not _is_gfx1250 and moe_a2a_backend.is_megamoe()
+
+
 def require_mlp_tp_gather(*, moe_a2a_backend=None):
     """
     Check if the input of MLP is obtained by all-gather rather than all-reduce. This only happens when each MLP TP group contains multiple attention DP groups.
@@ -1419,7 +1425,7 @@ def require_mlp_tp_gather(*, moe_a2a_backend=None):
             # bucket on every EP rank. As for FlashInfer A2A above, this only
             # enables DP-count bookkeeping; expert inputs remain local.
             return True
-        elif _is_hip and not _is_gfx1250 and moe_a2a_backend.is_megamoe():
+        elif aiter_megamoe_routes_by_dp_rows(moe_a2a_backend):
             # Aiter MegaMoEv2 ranks pick their route from the widest rank's rows, so
             # each needs every DP count. Expert inputs stay local, but graph buckets
             # align to the widest rank and gathered buffers are sized for the group.

@@ -162,10 +162,12 @@ def _row_bound_kwargs(mega, run_tokens: int, mtpr: int) -> dict[str, int]:
     per-call default.
     ``max_tokens`` is the gathered DP max alone: a rank whose own rows exceed it
     makes aiter raise rather than plan a route its peers do not.
-    The route follows from the rows alone, captured or eager. A decode graph
-    bakes the route of its bucket's rows. The DP group replays a step's graph on
-    every rank or runs the step eagerly on every rank, so the ranks of one call
-    read the same DP counts either way.
+    The route follows from the rows alone, captured or eager, and a graph bakes
+    the route of its bucket's rows. So the ranks of one call must read the same
+    DP counts. On a decode step the DP group replays the graph on every rank or
+    runs eagerly on every rank. On a prefill step the ranks replay one shared
+    bucket (prefill_graph_tolerates_sum_len), an idle rank padded to it, or all
+    run eagerly.
     """
     if not _routes_per_call(type(mega)) or is_dsa_enable_prefill_cp():
         return {}
