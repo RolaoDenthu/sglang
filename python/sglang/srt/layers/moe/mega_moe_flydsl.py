@@ -17,6 +17,7 @@ from sglang.kernels.ops.moe.fill_padded_rows import _fill_padded_rows
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsa.utils import is_dsa_enable_prefill_cp
 from sglang.srt.layers.dp_attention import (
+    dp_gather_width,
     get_dp_global_num_tokens,
     get_is_extend_in_batch,
 )
@@ -168,12 +169,17 @@ def _row_bound_kwargs(mega, run_tokens: int, mtpr: int) -> dict[str, int]:
     runs eagerly on every rank. On a prefill step the ranks replay one shared
     bucket (prefill_graph_tolerates_sum_len), an idle rank padded to it, or all
     run eagerly.
+    A batch without a count per DP rank (a DP-local draft, a skipped MLP
+    all-gather) names this rank's rows alone, so it keeps the default too.
     """
     if not _routes_per_call(type(mega)) or is_dsa_enable_prefill_cp():
         return {}
+    global_num_tokens = get_dp_global_num_tokens()
+    dp_width = dp_gather_width()
+    if dp_width > 1 and len(global_num_tokens or ()) < dp_width:
+        return {}
     # The DP counts include graph padding; without them (attention TP) every
     # rank runs the same rows.
-    global_num_tokens = get_dp_global_num_tokens()
     tokens = max(global_num_tokens) if global_num_tokens else run_tokens
     rows = min(tokens, mtpr)
     if rows <= 0:

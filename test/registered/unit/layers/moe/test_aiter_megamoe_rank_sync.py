@@ -37,6 +37,17 @@ def no_prefill_cp(monkeypatch):
     monkeypatch.setattr(f"{_MEGA}.is_dsa_enable_prefill_cp", lambda: False)
 
 
+@pytest.fixture(autouse=True)
+def one_count_per_dp_rank(monkeypatch):
+    """The DP counts a test publishes hold one entry per DP rank of the group; no
+    counts are attention TP."""
+    import sglang.srt.layers.moe.mega_moe_flydsl as mega
+
+    monkeypatch.setattr(
+        mega, "dp_gather_width", lambda: len(mega.get_dp_global_num_tokens() or [0])
+    )
+
+
 def test_ranks_pass_the_widest_source_rank_as_max_tokens(monkeypatch, no_prefill_cp):
     path = f"{_MEGA}.get_dp_global_num_tokens"
     # Busy ranks, an idle rank with zero rows, and the MTPR clamp.
@@ -172,6 +183,22 @@ def test_max_tokens_is_the_dp_max_even_when_local_rows_exceed_it(
     monkeypatch.setattr(f"{_MEGA}.get_dp_global_num_tokens", lambda: [300, 200])
     # Every rank passes the same bound; aiter refuses the inconsistent rank.
     assert _row_bound_kwargs(_TakesMaxTokens(), 400, 8192) == {"max_tokens": 300}
+
+
+@pytest.mark.parametrize("counts", [[7], [480], None])
+def test_counts_of_this_rank_alone_pass_no_row_bound(
+    monkeypatch, no_prefill_cp, counts
+):
+    # A DP-local draft or a skipped MLP all-gather leaves each of the two DP ranks
+    # its own count: 7 and 480 rows would plan the 256 and the 512 small-input
+    # capacity of one call.
+    monkeypatch.setattr(f"{_MEGA}.dp_gather_width", lambda: 2)
+    monkeypatch.setattr(f"{_MEGA}.get_dp_global_num_tokens", lambda: counts)
+    rows = counts[0] if counts else 7
+    assert _row_bound_kwargs(_TakesMaxTokens(), rows, 8192) == {}
+    # With one DP rank the same count is every rank's.
+    monkeypatch.setattr(f"{_MEGA}.dp_gather_width", lambda: 1)
+    assert _row_bound_kwargs(_TakesMaxTokens(), rows, 8192) == {"max_tokens": rows}
 
 
 @pytest.mark.parametrize(

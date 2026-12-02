@@ -64,6 +64,7 @@ def runtime(monkeypatch):
     monkeypatch.setattr(mega, "get_dp_global_num_tokens", lambda: state.global_tokens)
     monkeypatch.setattr(mega, "_ensure_mori_shmem", lambda: None)
     monkeypatch.setattr(mega, "_ep_rank_world", lambda: (state.rank, 8))
+    monkeypatch.setattr(mega, "dp_gather_width", lambda: 8)
     monkeypatch.setattr(mega, "is_dsa_enable_prefill_cp", lambda: False)
     # The ROCm split-K router reads a real MoEGate; the gate here is a stand-in.
     monkeypatch.setattr(
