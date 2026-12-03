@@ -2690,6 +2690,9 @@ class Envs:
     SGLANG_ROCM_MUSE_DENSE_TUNED = EnvBool(True)
     SGLANG_ROCM_MUSE_SHARED_ROUTER_POOLER = EnvBool(True)
     SGLANG_ROCM_MUSE_JOINT_ROUTER_POOLER = EnvBool(True)
+    # Decode / verify all-reduces (target attention output, draft o_proj / down_proj) on IPC-registered buffers (no
+    # per-call copy-in).
+    SGLANG_ROCM_MUSE_AR_REGISTERED = EnvBool(True)
     SGLANG_USE_CUSTOM_ROUTER_SUM = EnvBool(False)
 
     # ===================================================================

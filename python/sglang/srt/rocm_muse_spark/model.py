@@ -31,6 +31,9 @@ from sglang.kernels.ops.attention.verify_reduce_norm_gate import (
 )
 from sglang.kernels.ops.gemm.bf16_tiled_small_m_gemm import LAYOUT as TILED_GEMM_LAYOUT
 from sglang.kernels.ops.gemm.bf16_tiled_small_m_gemm import (
+    ROW_MAX_M as TILED_GEMM_ROW_MAX_M,
+)
+from sglang.kernels.ops.gemm.bf16_tiled_small_m_gemm import (
     prepare_tiled_weight,
     rowmajor_gemm,
     rowmajor_gemm_applies,
@@ -93,6 +96,7 @@ from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.rocm_muse_spark import (
     finalize_allreduce,
     mxfp4_moe,
+    registered_allreduce,
     router_pooler,
 )
 from sglang.srt.rocm_muse_spark.attention_kv_write import (
@@ -699,6 +703,8 @@ class MuseSpark1xAttention(nn.Module):
             prefix=add_prefix("o_proj", prefix),
             parallel_group="attn_tp",
         )
+        # the TP group's registered all-reduce buffers (post_load_weights), None off the registered path
+        self.registered_ar = None
         self.rotary_emb = (
             get_rope(
                 self.head_dim,
@@ -877,6 +883,36 @@ class MuseSpark1xAttention(nn.Module):
             if reduce and self.tp_size > 1:
                 output = tensor_model_parallel_all_reduce(output)
             return output
+        ar = self.registered_ar
+        if (
+            reduce
+            and ar is not None
+            and (
+                forward_batch.forward_mode.is_decode()
+                or forward_batch.forward_mode.is_target_verify()
+            )
+            and ar.takes(output.shape[0])
+        ):
+            rows = output.shape[0]
+            if rowmajor_gemm_applies(output, self.o_proj.weight):
+                rowmajor_gemm(output, self.o_proj.weight, out=ar.inp[:rows])
+                return ar.all_reduce(rows)
+            # above the row-major table: the unquantized linear's own route (aiter tgemm.mm), written in place
+            if (
+                rows > TILED_GEMM_ROW_MAX_M
+                and self.o_proj.bias is None
+                and output.is_contiguous()
+                and output.dtype == torch.bfloat16
+                and _get_tgemm()
+            ):
+                _tgemm.mm(
+                    output,
+                    self.o_proj.weight,
+                    None,
+                    otype=torch.bfloat16,
+                    out=ar.inp[:rows],
+                )
+                return ar.all_reduce(rows)
         output, _ = self.o_proj(output, skip_all_reduce=not reduce)
         return output
 
@@ -2586,6 +2622,12 @@ class MuseSparkTextForCausalLM(nn.Module):
         if router_pooler.JOINT_ROUTER_POOLER:
             for moe in moe_layers:
                 router_pooler.prepare_joint_router_pooler(moe)
+        if registered_allreduce.ENABLED:
+            ar = registered_allreduce.RegisteredAllReduce(
+                self.config.hidden_size, next(self.parameters()).device
+            )
+            for layer in self.model.layers:
+                layer.self_attn.registered_ar = ar if ar.ca is not None else None
         if _TLX_ROUTER_GEMM:
             for moe in moe_layers:
                 if moe.router_in_fp32:
