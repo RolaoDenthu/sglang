@@ -58,7 +58,7 @@ from sglang.srt.model_executor.runner_utils.pool import (
     graph_pool_borrow_enabled,
 )
 from sglang.srt.model_loader.weight_utils import get_pp_stage_load_group
-from sglang.srt.models.dflash import DFlashMLAAttention
+from sglang.srt.models.dflash import DFlash2DraftModel, DFlashMLAAttention
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
     get_exec,
@@ -628,6 +628,21 @@ class DFlashWorkerV2(BaseSpecWorker):
         )
         self._draft_sampler = None
         self.draft_model = bundle.draft_model
+        # A sequence-parallel Muse Spark target projects its packed captures with the draft's fc itself and gathers
+        # the projected rows (gfx95 only, where the Muse Spark target is the ROCm model).
+        if (
+            self._muse_target
+            and isinstance(self.draft_model, DFlash2DraftModel)
+            and self.draft_model.token_shards_context_fc
+        ):
+            target_worker.model_runner.model.set_dflash_context_projector(
+                self.draft_model
+            )
+            if get_parallel().tp_rank == 0:
+                logger.info(
+                    "DFLASH prefill context projection runs before the target's "
+                    "sequence-parallel gather."
+                )
         self.selector = self.draft_model.candidate_selector
         # Ascend keeps selector proposal aligned with its greedy-only verify path.
         self._selector_sampling_enabled = not _is_npu
