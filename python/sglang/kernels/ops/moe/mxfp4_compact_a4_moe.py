@@ -24,9 +24,11 @@ from aiter.ops.triton._triton_kernels.quant.quant import _mxfp4_quant_op
 
 MAX_ROWS = 512
 BLOCK_M = 16
-# From 384 rows, 32-slot blocks: an expert with 17-32 routes reads its weights once instead of twice (MI355X per
-# layer at M 512: 199.7 -> 180.1 us at 32 local experts, 358.1 -> 328.6 at 64); below, 16 is as fast or faster.
-BLOCK_M_LARGE, LARGE_ROWS = 32, 384
+# From 128 rows, 32-slot blocks: an expert with 17-32 routes reads its weights once instead of twice. The live
+# verify routing at 128-192 rows (TP4/EP4, MI355X) touches 34-37 of 64 local experts and re-streams 14-21% of the
+# 16-slot blocks on hot experts (8-9 extra blocks per layer per rank at 160 rows, ~2.5 us each); on a uniform
+# routing 32-slot blocks cost 1.5-2% instead. At M 512: 199.7 -> 180.1 us at 32 local experts, 358.1 -> 328.6 at 64.
+BLOCK_M_LARGE, LARGE_ROWS = 32, 128
 
 
 @triton.jit
