@@ -22,6 +22,7 @@ from sglang.kernels.ops.speculative.lilicorr import lilicorr_topk_lse
 from sglang.srt.arg_groups.choices import DFLASH_MLA_ONLY_DRAFT_BACKENDS
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
 from sglang.srt.configs.laguna import normalize_gating
+from sglang.srt.distributed.utils import get_group_rank_size
 from sglang.srt.environ import envs
 from sglang.srt.hf_transformers import get_rope_config
 from sglang.srt.layers.activation import SiluAndMul
@@ -35,10 +36,12 @@ from sglang.srt.layers.linear import (
     ReplicatedLinear,
     RowParallelLinear,
 )
+from sglang.srt.layers.moe.utils import should_skip_mlp_all_reduce
 from sglang.srt.layers.logits_processor import (
     LogitsProcessorOutput,
     should_apply_lm_head_quant_method,
 )
+from sglang.srt.layers.quantization import unquant as _unquant
 from sglang.srt.layers.quantization.unquant import (
     UnquantizedLinearMethod,
     bf16_gemm_dispatch,
@@ -61,7 +64,7 @@ from sglang.srt.models.utils import (
     bind_or_assign,
     keeps_no_quant_config,
 )
-from sglang.srt.runtime_context import get_parallel, get_spec
+from sglang.srt.runtime_context import get_forward, get_parallel, get_spec
 from sglang.srt.speculative.dflash_utils import (
     can_dflash_slice_qkv_weight,
     get_dflash_attention_sliding_window_size,
@@ -127,6 +130,73 @@ _GFX950_ROWMAJOR_WEIGHTS = ((2560, 8192), (8192, 7168), (14336, 8192))
 _GFX950_HIPBLASLT_WEIGHTS = ((14336, 8192),)
 _GFX950_HIPBLASLT_ROWS = range(33, 129)
 logger = logging.getLogger(__name__)
+
+
+def _draft_gemm_into(layer: RowParallelLinear, x: torch.Tensor, out: torch.Tensor) -> bool:
+    """``out[:] = x @ layer.weight.T`` through the very kernel ``UnquantizedLinearMethod.apply`` would launch for this
+    call on gfx950, when that kernel can write caller storage: the row-major table (``small_m_rowmajor``, <= 128 rows)
+    or aiter's tgemm; mirrors apply's order (TLX, row-major, tiled copy, hipBLASLt preference, the Triton a16w16 route,
+    tgemm) and returns False wherever apply would take a route this function does not reproduce, so the caller runs the
+    layer as before (route equality per row count against apply was verified on the draft's shapes)."""
+    weight = layer.weight
+    if _unquant._use_tlx_gemm and getattr(_unquant, "tlx_gemm", None) is not None and _unquant.tlx_gemm.mm_supported(x, weight):
+        return False
+    if getattr(layer, "small_m_rowmajor", False) and rowmajor_gemm_applies(x, weight):
+        rowmajor_gemm(x, weight, out=out)
+        return True
+    tiled = getattr(layer, "small_m_tiled_weight", None)
+    if tiled is not None and _unquant.tiled_gemm_applies(x, tiled):
+        return False
+    if not (_unquant._use_aiter and not _unquant._skip_aiter_unquant and type(weight.data) is torch.Tensor):
+        return False
+    if _unquant.prefer_hipblaslt(x.shape[0], *weight.shape):
+        return False
+    if _unquant._prefer_triton_a16w16(x, weight):
+        return False
+    if _unquant._is_gfx1250:
+        return False
+    try:
+        from aiter.tuned_gemm import tgemm
+    except Exception:  # aiter without tuned_gemm: the layer's own path
+        return False
+    tgemm.mm(x, weight, None, otype=torch.bfloat16, out=out)
+    return True
+
+
+def _registered_row_parallel(layer: RowParallelLinear, x: torch.Tensor, ar) -> Optional[torch.Tensor]:
+    """``layer(x)[0]`` (GEMM + TP all-reduce) with the GEMM written straight into the TP group's registered all-reduce
+    input and the all-reduce on the registered path, i.e. without the per-call copy-in the custom all-reduce otherwise
+    stages (the mechanism and ``ar`` are srt/rocm_muse_spark/registered_allreduce.py: same GEMM kernel as the layer's
+    own route (_draft_gemm_into), same all-reduce kernel on the same bytes, bitwise).
+    None when the layer would not all-reduce here, the rows exceed the registered pair, or the GEMM route is not one
+    _draft_gemm_into reproduces: the caller then runs the layer as before."""
+    if (
+        ar is None
+        or layer.bias is not None
+        or x.dim() != 2
+        or x.dtype != torch.bfloat16
+        or not x.is_contiguous()
+        or layer.weight.dtype != torch.bfloat16
+        or layer.parallel_group not in (None, "tp")
+        or not isinstance(layer.quant_method, UnquantizedLinearMethod)
+    ):
+        return None
+    _, tp_size = get_group_rank_size(layer.tp_group)
+    if not (
+        layer.reduce_results
+        and tp_size > 1
+        and not layer.use_decode_attn_tp
+        and not layer.use_dp_attention_reduce
+        and not should_skip_mlp_all_reduce()
+        and not get_forward().sp_active
+    ):
+        return None
+    rows = x.shape[0]
+    if not ar.takes(rows):
+        return None
+    if not _draft_gemm_into(layer, x, ar.inp[:rows]):
+        return None
+    return ar.all_reduce(rows)
 
 
 def _logical_linear_weight_shape(
@@ -421,6 +491,8 @@ class DFlashAttention(nn.Module):
             quant_config=quant_config,
             prefix=f"{prefix}.o_proj" if prefix else "o_proj",
         )
+        # the TP group's registered all-reduce pair of the draft (post_load_weights), None off the registered path
+        self.registered_ar = None
 
         self.use_gemma_norm = bool(getattr(config, "use_gemma_norm", False))
         norm_cls = GemmaRMSNorm if self.use_gemma_norm else RMSNorm
@@ -616,7 +688,9 @@ class DFlashAttention(nn.Module):
                 q, k, v, forward_batch, sinks=self.attention_sink_bias, **kwargs
             )
         attn_output = self.apply_attention_output(attn_output, hidden_states)
-        output, _ = self.o_proj(attn_output)
+        output = _registered_row_parallel(self.o_proj, attn_output, self.registered_ar)
+        if output is None:
+            output, _ = self.o_proj(attn_output)
         return output
 
     def apply_attention_output(
@@ -873,6 +947,8 @@ class DFlashMLP(nn.Module):
             quant_config=quant_config,
             prefix="down_proj" if not prefix else f"{prefix}.down_proj",
         )
+        # the TP group's registered all-reduce pair of the draft (post_load_weights), None off the registered path
+        self.registered_ar = None
         hidden_act = getattr(config, "hidden_act", "silu")
         if hidden_act == "silu":
             self.act_fn = SiluAndMul()
@@ -906,8 +982,10 @@ class DFlashMLP(nn.Module):
         else:
             gate_up, _ = self.gate_up_proj(x)
         x = self.act_fn(gate_up)
-        x, _ = self.down_proj(x)
-        return x
+        out = _registered_row_parallel(self.down_proj, x, self.registered_ar)
+        if out is None:
+            out, _ = self.down_proj(x)
+        return out
 
 
 @torch.compile(dynamic=True, backend=get_compiler_backend(), disable=_is_npu)
@@ -1619,6 +1697,37 @@ class DFlashDraftModel(nn.Module):
         for layer in self.layers:
             if isinstance(layer.self_attn, DFlashMLAAttention):
                 layer.self_attn.absorb_kv_b_proj()
+        self._init_registered_all_reduce()
+
+    def _init_registered_all_reduce(self) -> None:
+        """One IPC-registered (input, output) pair for the draft layers' o_proj / down_proj all-reduces: the GEMMs
+        write the registered input in place and the custom all-reduce skips its per-call copy-in (10 device memcpys of
+        4.4 us per draft step). Same switch and module as the target's attention all-reduce."""
+        if not _is_gfx95:
+            return
+        from sglang.srt.rocm_muse_spark import registered_allreduce
+
+        if not registered_allreduce.ENABLED:
+            return
+        ar = registered_allreduce.RegisteredAllReduce(
+            int(self.config.hidden_size), next(self.parameters()).device
+        )
+        if ar.ca is None:
+            return
+        n = 0
+        for layer in self.layers:
+            if isinstance(layer.self_attn, DFlashAttention):
+                layer.self_attn.registered_ar = ar
+                n += 1
+            if isinstance(layer.mlp, DFlashMLP):
+                layer.mlp.registered_ar = ar
+                n += 1
+        logger.info(
+            "Muse DFlash draft all-reduce on registered buffers: %d row-parallel linears, %d x %d rows",
+            n,
+            registered_allreduce.MAX_ROWS,
+            int(self.config.hidden_size),
+        )
 
 
 class DFlashLagunaAttention(DFlashAttention):

@@ -119,9 +119,11 @@ except ImportError:  # no FlyDSL with the gfx1250 TDM / WMMA ops
 try:
     from sglang.kernels.ops.attention.muse_extend_flydsl import (
         muse_extend_attention_fly,
+        precompile_muse_extend_variants,
     )
 except ImportError:
     muse_extend_attention_fly = None
+    precompile_muse_extend_variants = None
 try:
     from sglang.kernels.ops.attention import muse_verify_fly_gfx1250
 except ImportError:
@@ -311,6 +313,9 @@ def _muse_verify_attention(
     num_tokens, num_query_heads, head_size = q.shape
     _, block_size, num_kv_heads, _ = k.shape
     num_seqs = len(seqused_k)
+    # the FlyDSL verify kernels take int32 lengths: the batch's int32 copy, made once per step, instead of a cast
+    # inside every layer's call
+    seqused_k_fly = seqused_k_i32 if seqused_k_i32 is not None else seqused_k
     sliding_window = 1 + window_size[0]
     if not (
         num_seqs > 0
@@ -393,7 +398,7 @@ def _muse_verify_attention(
         ):
             _defer_or_merged(
                 swa_verify_flydsl(
-                    q, k, v, out, seqused_k, block_table, softmax_scale, k_descale, v_descale,
+                    q, k, v, out, seqused_k_fly, block_table, softmax_scale, k_descale, v_descale,
                     window=sliding_window, defer_reduce=_VERIFY_REDUCE_DEFERRAL.requested,
                 ),
                 v_descale,
@@ -442,7 +447,7 @@ def _muse_verify_attention(
             )
         _defer_or_merged(
             (gqa_verify_flydsl_balanced if balanced else gqa_verify_flydsl)(
-                q, k, v, out, seqused_k, block_table, softmax_scale, k_descale, v_descale,
+                q, k, v, out, seqused_k_fly, block_table, softmax_scale, k_descale, v_descale,
                 defer_reduce=_VERIFY_REDUCE_DEFERRAL.requested,
             ),
             v_descale,
@@ -1105,6 +1110,8 @@ class AiterAttnBackend(AttentionBackend):
             and muse_extend_attention_fly is not None
             and envs.SGLANG_ROCM_MUSE_EXTEND_FLYDSL.get()
         )
+        # sliding layers on the FlyDSL kernel's window variant as well (0.63x the Gluon window kernel's time)
+        self.muse_extend_swa_fly = self.muse_extend_fly and self.muse_extend_swa_gluon
         self.muse_verify_kernels = frozenset(
             name
             for name, env in (
@@ -1128,6 +1135,8 @@ class AiterAttnBackend(AttentionBackend):
                 self.muse_extend_fp8_q,
                 sorted(self.muse_verify_kernels),
             )
+        if self.muse_extend_fly:
+            self._precompile_muse_extend()
 
         # aiter kernel related initialization
         self.max_num_partitions = (
@@ -1852,6 +1861,17 @@ class AiterAttnBackend(AttentionBackend):
         )
         return page_table, swa_page_table
 
+    def _precompile_muse_extend(self) -> None:
+        """Compile every FlyDSL extend variant a server reaches (one per batch-size class, full and sliding
+        layers) now: a first-use compile costs ~2.5 s inside a timed request."""
+        precompile_muse_extend_variants(
+            page=self.page_size,
+            hk=self.num_kv_head,
+            scale=self.head_dim**-0.5,
+            windows=(0, 2047) if self.muse_extend_swa_fly else (0,),
+            device=self.device,
+        )
+
     def _muse_extend_fly(
         self, q, k, v, layer, forward_batch, cache_loc, k_descale, v_descale, sinks
     ):
@@ -2035,8 +2055,9 @@ class AiterAttnBackend(AttentionBackend):
             if not self._muse_extend_fp8_logged:
                 self._muse_extend_fp8_logged = True
                 logger.info(
-                    "Muse extend FP8 (a8) for full%s layers, q=%d max_q=%d",
+                    "Muse extend FP8 (a8) for full%s layers%s, q=%d max_q=%d",
                     " and sliding" if self.muse_extend_swa_gluon else "",
+                    " (sliding on the FlyDSL kernel)" if self.muse_extend_swa_fly else "",
                     q_u.shape[0],
                     self.forward_metadata.max_q_len,
                 )
@@ -2073,7 +2094,7 @@ class AiterAttnBackend(AttentionBackend):
         ):
             extend = (
                 muse_extend_attention_fly
-                if self.muse_extend_fly and not swa_gluon
+                if self.muse_extend_fly and (not swa_gluon or self.muse_extend_swa_fly)
                 else muse_extend_attention
             )
             extend(

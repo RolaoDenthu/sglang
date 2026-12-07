@@ -27,6 +27,13 @@ _MIN_ROWS = {(18432, 8192): 129, (8192, 8192): 129}
 # --tune-quant): 29 / 68 / 135 us for K 2048 / 4096 / 8192, 5.9-6.9 TB/s.
 _ROW_QUANT_CONFIGS = {2048: (1, 2), 4096: (1, 2), 8192: (1, 4)}
 _gemm_a8w8_ck = None
+# [N, K] weights (the MoE pooler / unpooler) that run on hipBLASLt's row-wise FP8 GEMM (torch._scaled_mm) at
+# HIPBLASLT_ROWS: 0.69-0.78x the CK default's time, measured cold on MI355X / ROCm 10.0; the same FP32 accumulation,
+# a different K summation order (outputs equal, or one element in 1e7 one bf16 ulp apart).
+_HIPBLASLT_WEIGHTS = frozenset({(4096, 8192), (8192, 4096)})
+# torch._scaled_mm runs hipBLASLt's heuristic for every (M, N, K) it has not seen (0.1-0.3 ms of host time per call,
+# CK 0.02 ms), so only the sequence-parallel shard widths of full 16K / 8K chunks take it.
+HIPBLASLT_ROWS = frozenset({2048, 4096})
 
 
 @triton.jit
@@ -133,9 +140,14 @@ def _gemm():
 
 
 def fp8_prefill_gemm(xq: torch.Tensor, xs: torch.Tensor, fp8_weight) -> torch.Tensor:
-    """``(xq * xs[:, None]) @ (wq * ws[:, None]).T`` in BF16 through aiter's CK a8w8 GEMM; it takes the activation
-    scales as [M, 1] and the channel scales as [N, 1], both FP32."""
+    """``(xq * xs[:, None]) @ (wq * ws[:, None]).T`` in BF16 through hipBLASLt's row-wise FP8 GEMM for the weights
+    and widths in ``_HIPBLASLT_WEIGHTS`` / ``HIPBLASLT_ROWS``, else aiter's CK a8w8 GEMM; activation scales [M],
+    channel scales [N], both FP32."""
     wq, ws = fp8_weight
+    if xq.shape[0] in HIPBLASLT_ROWS and tuple(wq.shape) in _HIPBLASLT_WEIGHTS:
+        return torch._scaled_mm(
+            xq, wq.t(), xs.view(-1, 1), ws.view(1, -1), out_dtype=torch.bfloat16
+        )
     return _gemm()(
         xq, wq, xs.view(-1, 1), ws.view(-1, 1), bias=None, dtype=torch.bfloat16
     )

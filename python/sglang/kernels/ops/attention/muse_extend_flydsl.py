@@ -1,7 +1,8 @@
 """Muse Spark full-attention extend (prefill) on gfx950 in FlyDSL.
 
 FP8 e4m3 Q [tokens, 8 * KV heads, 64] (per-tensor descale) over a paged FP8 e4m3 KV cache [pages, 16, KV heads, 64],
-causal, BF16 output. Same API as ``muse_extend_gluon.muse_extend_attention`` (``muse_extend_attention_fly``).
+causal or sliding-window (``window`` > 0: key visible iff qpos - window < key <= qpos), BF16 output. Same API as
+``muse_extend_gluon.muse_extend_attention`` (``muse_extend_attention_fly``).
 
 One workgroup = (16-token query block, KV head) = 128 query columns (16 tokens x GQA 8); 4 waves of 32 columns
 (4 tokens x 8 heads), 3 waves / SIMD (waves_per_eu=3, ~156 VGPRs). Transposed form on 32x32x64 scaled FP8 MFMAs:
@@ -20,12 +21,21 @@ One workgroup = (16-token query block, KV head) = 128 query columns (16 tokens x
     for the DMA of the stage being read. 16-byte chunks XOR-swizzled by row ((r>>1) + 2 (r>>3)) & 3: the b128 K
     reads and the transposed V reads are bank-conflict free.
   * Page ids are vector loads (SMEM loads placed after LDS DMAs get a conservative vmcnt(0)).
+  * Sliding window: a block starts at the tile of its first visible key; the 0-2 leading tiles that some query of the
+    block no longer sees take a two-sided mask (rounded up to one whole LDS-stage group), the rest run as the full
+    layers do. LDS stages follow the tile index relative to that first tile.
+  * Tail split: the last (units mod slots) units of a launch, the round the dispatcher cannot fill, run TAIL_SPLIT
+    times over disjoint key ranges when the batch holds long blocks; their FP32 partials (unnormalized O, running max,
+    row sum) are combined by ``_merge_tail`` (the flash-decoding LSE combine), a summation reorder at FP32.
 See DEVLOG.md for the version history, measurements and dead ends.
 """
 
 import functools
 import math
 
+import torch
+import triton
+import triton.language as tl
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from aiter.ops.flydsl.kernels import buffer_ops
@@ -53,6 +63,11 @@ LOG2_448 = math.log2(
 SC_TH = 384.0
 SC_TGT = 96.0
 STAGE = 2 * TILE * HD  # K + V bytes of one LDS stage
+# Tail split: a launch's last (units mod slots) units, the round the dispatcher cannot fill, run as TAIL_SPLIT key-range
+# units each (FP32 partials, merged by _merge_tail); blocks under SPLIT_MIN_TILES run whole in their first unit.
+TAIL_SPLIT = 3
+SPLIT_MIN_TILES = 256
+_WG_PER_CU = 3  # this kernel's occupancy (156 VGPRs)
 
 
 def _f32(v):
@@ -136,7 +151,9 @@ def _launcher(
     sc_th=SC_TH,
     sc_tgt=SC_TGT,
     ppb=1,
+    window=0,
 ):
+    # window: sliding window in keys (0 = full causal)
     # ppb: 16-row blocks per physical page (physical page = 16 ppb tokens; kv_s0 = physical page stride)
     # scheck: sum-checked lazy softmax (no per-tile max)
     vsum = False  # row sums on the ones-MFMA (True: on the VALU, packed adds)
@@ -152,7 +169,8 @@ def _launcher(
     class Lds:
         kv: fx.Array[fx.Int8, nbuf * STAGE, 16]
 
-    @flyc.kernel(name="muse_extend_fly")
+    # the name carries the launch signature: FlyDSL's on-disk cache keys on it
+    @flyc.kernel(name="muse_extend_fly_v2" + (f"_w{window}" if window else ""))
     def kernel(
         q: fx.Tensor,
         k: fx.Tensor,
@@ -164,8 +182,13 @@ def _launcher(
         qd: fx.Tensor,
         kd: fx.Tensor,
         vd: fx.Tensor,
+        po: fx.Tensor,
+        pml: fx.Tensor,
+        pmeta: fx.Tensor,
         num_seqs: fx.Int32,
         nqb: fx.Int32,
+        base: fx.Int32,
+        r_units: fx.Int32,
         bt_s0: fx.Int32,
         q_s0: fx.Int32,
         o_s0: fx.Int32,
@@ -176,6 +199,14 @@ def _launcher(
         lane = tid % 64
         col = lane % 32
         hl = lane // 32
+        # the launch's last r_units units (workgroups base ..) are the drain: each runs TAIL_SPLIT times as key-range
+        # split s_idx of unit base + (pid - base) % r_units, tail index tb
+        is_split = pid >= base
+        idx = pid - base
+        r_safe = (r_units > 0).select(r_units, fx.Int32(1))
+        s_idx = is_split.select(idx // r_safe, fx.Int32(0))
+        pid = is_split.select(base + idx % r_safe, pid)
+        tb = pid - base
         h = pid % hk
         # longest blocks (last of a request) first
         qb = nqb - 1 - pid // hk
@@ -222,6 +253,33 @@ def _launcher(
         # tiles below `interior` are visible to every query of the block: no masks
         interior = (ctx + local * BQ + 1) // TILE
         interior = (interior < n_tiles).select(interior, n_tiles)
+        if fx.const_expr(window > 0):
+            # j0 = tile of the block's first visible key; tiles below full_lo hold keys some query of the block no
+            # longer sees and take the two-sided mask; their count (0-2) is rounded up to a multiple of nbuf so they
+            # form a whole static-stage group (the two-sided mask is exact on a fully visible tile)
+            lo_key = ctx + local * BQ - (window - 1)
+            lo_key = (lo_key > 0).select(lo_key, fx.Int32(0))
+            j0 = lo_key // TILE
+            hi_key = ctx + blk_end - window
+            hi_key = (hi_key > 0).select(hi_key, fx.Int32(0))
+            full_lo = (hi_key + (TILE - 1)) // TILE
+            full_lo = (full_lo < interior).select(full_lo, interior)
+            full_lo = (full_lo > j0).select(full_lo, j0)
+            j0 = valid.select(j0, fx.Int32(0))
+            full_lo = valid.select(full_lo, fx.Int32(0))
+            nlo = ((full_lo - j0 + (nbuf - 1)) // nbuf) * nbuf
+        else:
+            j0 = fx.Int32(0)
+            nlo = fx.Int32(0)
+        # split unit s_idx takes tiles [n_tiles s / ns, n_tiles (s + 1) / ns) of its block (ns = 1 for a short block:
+        # unit 0 runs it whole, the others are empty and write m = M_INIT, l = 0, O = 0)
+        ns = (is_split & (n_tiles >= SPLIT_MIN_TILES)).select(fx.Int32(TAIL_SPLIT), fx.Int32(1))
+        t_lo = (n_tiles * s_idx) // ns
+        t_hi = (n_tiles * (s_idx + 1)) // ns
+        t_lo = (t_lo < n_tiles).select(t_lo, n_tiles)
+        t_hi = (t_hi < n_tiles).select(t_hi, n_tiles)
+        j0 = is_split.select(t_lo, j0)
+        n_end = is_split.select(t_hi, n_tiles)
         last_page = (seq_len - 1) // PAGE
         bt_row = seq * bt_s0
 
@@ -365,7 +423,7 @@ def _launcher(
             )
 
         def softmax_step(j, stage_off, si, o_acc, negm, thr, l_run, masked, sc):
-            # keys 64 * (mts * si) .. of the tile: mts row tiles of 32 keys
+            # keys 64 * (mts * si) .. of the tile: mts row tiles of 32 keys; masked: 0 none, 1 causal, 2 two-sided
             kfr = []
             for t in range_constexpr(mts):
                 mt = si * mts + t
@@ -387,18 +445,31 @@ def _launcher(
             for t in range_constexpr(mts):
                 mt = si * mts + t
                 x = _vec(s[t], 16)
-                if fx.const_expr(masked):
+                if fx.const_expr(masked == 2):
                     lim = qpos - j * TILE - 4 * hl
+                    lim_lo = lim - (window - 1)
                     flat.extend(
                         _to_raw(
-                            (fx.Int32(32 * mt + 8 * (r // 4) + r % 4) <= lim).select(
-                                x[r], ninf
-                            )
+                            (
+                                (fx.Int32(32 * mt + 8 * (r // 4) + r % 4) <= lim)
+                                & (fx.Int32(32 * mt + 8 * (r // 4) + r % 4) >= lim_lo)
+                            ).select(x[r], ninf)
                         )
                         for r in range(16)
                     )
                 else:
-                    flat.extend(_to_raw(x[r]) for r in range(16))
+                    if fx.const_expr(masked):
+                        lim = qpos - j * TILE - 4 * hl
+                        flat.extend(
+                            _to_raw(
+                                (fx.Int32(32 * mt + 8 * (r // 4) + r % 4) <= lim).select(
+                                    x[r], ninf
+                                )
+                            )
+                            for r in range(16)
+                        )
+                    else:
+                        flat.extend(_to_raw(x[r]) for r in range(16))
             mx = _tree_max(flat)
             need = arith.cmpf(arith.CmpFPredicate.OGT, mx, _to_raw(thr))
             vote = fx.Int64(_rocdl.ballot(T.i64, need))
@@ -660,8 +731,9 @@ def _launcher(
             _rocdl.s_barrier()
             fx.rocdl.sched_barrier(0)
 
-        def step(j, st, stage, masked):
-            # stage: Python int (static LDS stage, scoped reads) or None (dynamic j % nbuf, unscoped)
+        def step(j, st, stage, masked, sidx=None):
+            # j: absolute tile. stage: Python int (static LDS stage, scoped reads) or None (dynamic stage sidx,
+            # the tile's index relative to the block's first tile, unscoped)
             o_acc = list(st[0:2])
             negm, thr, l_run = st[2], st[3], st[4]
             ids = list(st[5:7])
@@ -669,8 +741,8 @@ def _launcher(
             nids = pages(j + nbuf)
             fx.rocdl.sched_barrier(0)
             if fx.const_expr(stage is None):
-                issue_dma(j + nbuf - 1, ((j + nbuf - 1) % nbuf) * STAGE, ids, None)
-                stage_off = (j % nbuf) * STAGE
+                issue_dma(j + nbuf - 1, ((sidx + nbuf - 1) % nbuf) * STAGE, ids, None)
+                stage_off = sidx * STAGE
                 sc = None
             else:
                 nst = (stage + nbuf - 1) % nbuf
@@ -693,10 +765,10 @@ def _launcher(
                 + [_to_raw(x) for x in nids]
             )
 
-        # prologue: tiles 0 .. nbuf - 2 in flight, page ids of tile nbuf - 1
+        # prologue: tiles j0 .. j0 + nbuf - 2 in flight, page ids of tile j0 + nbuf - 1
         for t in range_constexpr(nbuf - 1):
-            issue_dma(fx.Int32(t), t * STAGE, pages(fx.Int32(t)), t)
-        ids0 = pages(fx.Int32(nbuf - 1))
+            issue_dma(j0 + t, t * STAGE, pages(j0 + t), t)
+        ids0 = pages(j0 + (nbuf - 1))
         nm0 = _to_raw(
             fx.Vector.from_elements(
                 [fx.Float32(bias - M_INIT), fx.Float32(bias - M_INIT)], fx.Float32
@@ -705,24 +777,59 @@ def _launcher(
         thr0 = arith.mulf(_f32(M_INIT + rescale), inv_c)
         l0 = _to_raw(fx.full(2, 0.0, fx.Float32))
         init = [zero16, zero16, nm0, thr0, l0] + ids0
-        # interior tiles in groups of nbuf with static LDS stages, then the rest with dynamic stages
-        ngr = interior // nbuf
+        if fx.const_expr(window > 0):
+            # the two-sided tiles: one static-stage group (nlo is 0 or nbuf)
+            if nlo > 0:
+                stw = list(init)
+                for u in range_constexpr(nbuf):
+                    stw = step(j0 + u, stw, u, 2)
+                init = stw
+        # interior tiles in groups of nbuf with static LDS stages, then the rest with dynamic stages; tile indices
+        # relative to j0, so relative tile t sits in LDS stage t % nbuf
+        n_rel = n_end - j0
+        nint = interior - j0
+        nint = (nint > 0).select(nint, fx.Int32(0))
+        nint = (nint < n_rel).select(nint, n_rel)
+        u_lo = (nint > nlo).select(nint, nlo)
+        ngr = (u_lo - nlo) // nbuf
         for gi, st in range(0, ngr, 1, init=init):
-            j0 = fx.Int32(arith.index_cast(T.i32, _to_raw(gi))) * nbuf
+            t0 = nlo + fx.Int32(arith.index_cast(T.i32, _to_raw(gi))) * nbuf
             for u in range_constexpr(nbuf - 1):
-                st = step(j0 + u, st, u, False)
-            fin0 = yield step(j0 + nbuf - 1, st, nbuf - 1, False)
-        for jj, st in range(ngr * nbuf, interior, 1, init=list(fin0)):
-            j = fx.Int32(arith.index_cast(T.i32, _to_raw(jj)))
-            fin = yield step(j, st, None, False)
-        for jj, st in range(0, n_tiles - interior, 1, init=list(fin)):
-            j = interior + fx.Int32(arith.index_cast(T.i32, _to_raw(jj)))
-            fin2 = yield step(j, st, None, True)
+                st = step(j0 + t0 + u, st, u, False)
+            fin0 = yield step(j0 + t0 + (nbuf - 1), st, nbuf - 1, False)
+        for tt, st in range(nlo + ngr * nbuf, u_lo, 1, init=list(fin0)):
+            t = fx.Int32(arith.index_cast(T.i32, _to_raw(tt)))
+            fin = yield step(j0 + t, st, None, False, sidx=t % nbuf)
+        for tt, st in range(u_lo, n_rel, 1, init=list(fin)):
+            t = fx.Int32(arith.index_cast(T.i32, _to_raw(tt)))
+            fin2 = yield step(j0 + t, st, None, True, sidx=t % nbuf)
         o_acc = list(fin2[0:2])
         l_run = _vec(fin2[4], 2)
         lsum = arith.addf(_to_raw(l_run[0]), _to_raw(l_run[1]))
         if fx.const_expr(vsum):
             lsum = _allreduce32(lsum, False)
+        if is_split:
+            # partials of a split unit, compact row (s_idx r_units + tb) 128 + 32 wave + col = (token in block) 8 +
+            # head in group: unnormalized O (FP32), per column the running max m (log2 domain) and the sum l of
+            # the FP8 P; pmeta[tb] = (first token of the block, KV head, valid tokens) for the merge
+            prow = (s_idx * r_units + tb) * 128 + wave * 32 + col
+            po_rs = buffer_ops.create_buffer_resource(po, max_size=True)
+            pml_rs = buffer_ops.create_buffer_resource(pml, max_size=True)
+            pm_rs = buffer_ops.create_buffer_resource(pmeta, max_size=True)
+            for dt in range_constexpr(2):
+                ov = _vec(o_acc[dt], 16)
+                for i in range_constexpr(4):
+                    seg = ov.shuffle(ov, [4 * i, 4 * i + 1, 4 * i + 2, 4 * i + 3])
+                    buffer_ops.buffer_store(_to_raw(seg), po_rs, prow * HD + hl * 4 + 32 * dt + 8 * i)
+            m_used = arith.subf(_f32(bias), _to_raw(_vec(fin2[2], 2)[0]))
+            ml = fx.Vector.from_elements([fx.Float32(m_used), fx.Float32(lsum)], fx.Float32)
+            buffer_ops.buffer_store(_to_raw(ml), pml_rs, prow * 2)
+            meta = fx.Vector.from_elements(
+                [q_start + local * BQ, h, q_len - local * BQ, fx.Int32(0)], fx.Int32
+            )
+            # every lane stores the same 16 bytes (a masked store needs a bounded descriptor to drop lanes)
+            buffer_ops.buffer_store(_to_raw(meta), pm_rs, tb * 4)
+            return
         inv = arith.divf(descale[2], lsum)
 
         o_base = buf_base_i64(out)
@@ -751,8 +858,13 @@ def _launcher(
         qd: fx.Tensor,
         kd: fx.Tensor,
         vd: fx.Tensor,
+        po: fx.Tensor,
+        pml: fx.Tensor,
+        pmeta: fx.Tensor,
         num_seqs: fx.Int32,
         nqb: fx.Int32,
+        base: fx.Int32,
+        r_units: fx.Int32,
         bt_s0: fx.Int32,
         q_s0: fx.Int32,
         o_s0: fx.Int32,
@@ -770,8 +882,13 @@ def _launcher(
             qd,
             kd,
             vd,
+            po,
+            pml,
+            pmeta,
             num_seqs,
             nqb,
+            base,
+            r_units,
             bt_s0,
             q_s0,
             o_s0,
@@ -779,6 +896,26 @@ def _launcher(
         ).launch(grid=(fx.Int64(grid), 1, 1), block=(NW * 64, 1, 1), stream=stream)
 
     return launch
+
+
+def precompile_muse_extend_variants(page, hk, scale, windows, device):
+    """Compile the kernel variants a server reaches (one per batch-size class and window) on 16-token
+    dummy sequences over a page-``page`` FP8 cache of ``hk`` KV heads, so no timed request pays the ~2.5 s FlyDSL
+    compile."""
+    kc = torch.zeros((8, page, hk, HD), dtype=torch.float8_e4m3fn, device=device)
+    vc = torch.zeros_like(kc)
+    one = torch.ones(1, dtype=torch.float32, device=device)
+    for bs in (1, 2, 4, 8, 16, 32, 64):
+        n = BQ * bs
+        q = torch.zeros((n, GQA * hk, HD), dtype=torch.float8_e4m3fn, device=device)
+        out = torch.empty((n, GQA * hk, HD), dtype=torch.bfloat16, device=device)
+        cu = torch.arange(0, n + 1, BQ, dtype=torch.int32, device=device)
+        seq_lens = torch.full((bs,), BQ, dtype=torch.int32, device=device)
+        # a page table as wide as a long-block batch turns the tail split on, which also compiles the merge
+        bt = torch.zeros((bs, SPLIT_MIN_TILES * TILE // page), dtype=torch.int32, device=device)
+        for window in windows:
+            muse_extend_attention_fly(q, kc, vc, out, cu, seq_lens, bt, one, one, one, scale, window=window)
+    torch.cuda.synchronize(device)
 
 
 def muse_extend_attention_fly(
@@ -803,16 +940,15 @@ def muse_extend_attention_fly(
     sc_tgt=400.0,
     sum_check=False,
 ):
-    """Causal full-attention extend: ``out [tokens, heads, 64]`` (BF16) from FP8 ``q`` and the paged FP8 cache
-    (same contract as ``muse_extend_gluon.muse_extend_attention``).
+    """Causal (``window`` 0) or sliding-window extend: ``out [tokens, heads, 64]`` (BF16) from FP8 ``q`` and the
+    paged FP8 cache (same contract as ``muse_extend_gluon.muse_extend_attention``).
 
     Defaults: P = 448 * exp2(s c - m) with m the running max (the rescale runs only when some score exceeds it,
     wave-uniform branch), as accurate as the Gluon kernel. ``sum_check=True``: opt-in faster variant without the
     per-tile max (P range proven by the ones-MFMA tile sum, rescale on overflow); ~3% faster at long prefixes,
     rel-L2 up to ~5% higher than Gluon on peaky test data."""
-    import torch
 
-    assert window == 0, "sliding window not implemented in the FlyDSL extend kernel"
+    assert window >= 0 and (window == 0 or (nbuf == 2 and not sum_check))
     n = q.shape[0]
     hk = k_cache.shape[2]
     bs = seq_lens.numel()
@@ -847,6 +983,12 @@ def muse_extend_attention_fly(
                 one = torch.ones(1, dtype=torch.float32, device=q.device)
             d = one
         descs.append(d)
+    # the tail split pays for itself only on long blocks (x0.96 at 1,600 tiles, x1.01 at 600, x1.08 at <= 128)
+    split_ok = window == 0 and block_table.shape[1] * k_cache.shape[1] >= SPLIT_MIN_TILES * TILE
+    pids = nqb * hk
+    r_units = pids % (_WG_PER_CU * _cu_count(q.device)) if split_ok else 0
+    base = pids - r_units
+    po, pml, pmeta = _partials(q.device)
     _run_compiled(
         _launcher(
             hk,
@@ -863,6 +1005,7 @@ def muse_extend_attention_fly(
             sc_th,
             sc_tgt,
             k_cache.shape[1] // PAGE,
+            int(window),
         ),
         q.view(torch.uint8),
         k_cache.view(torch.uint8),
@@ -872,12 +1015,78 @@ def muse_extend_attention_fly(
         seq_lens,
         block_table,
         *descs,
+        po,
+        pml,
+        pmeta,
         int(bs),
         int(nqb),
+        int(base),
+        int(r_units),
         int(block_table.stride(0)),
         int(q.stride(0)),
         int(out.stride(0)),
-        int(nqb * hk),
+        int(base + r_units * TAIL_SPLIT),
         fx.Stream(torch.cuda.current_stream(q.device).cuda_stream),
     )
+    if r_units:
+        _merge_tail(po, pml, pmeta, r_units, descs[2], out, hk)
     return out
+
+
+@functools.lru_cache(maxsize=8)
+def _cu_count(device):
+    return torch.cuda.get_device_properties(device).multi_processor_count
+
+
+@functools.lru_cache(maxsize=8)
+def _partials(device):
+    # one workspace per device for the tail units' partials (at most slots - 1 units: 75 MB), written by the kernel
+    # and read by the merge on the same stream; allocated once: a per-call 75 MB allocation goes through the
+    # caching allocator's free-and-retry path
+    r_max = _WG_PER_CU * _cu_count(device) - 1
+    return (
+        torch.empty((TAIL_SPLIT, r_max, 128, HD), dtype=torch.float32, device=device),
+        torch.empty((TAIL_SPLIT, r_max, 128, 2), dtype=torch.float32, device=device),
+        torch.empty((r_max, 4), dtype=torch.int32, device=device),
+    )
+
+
+@triton.jit
+def _merge_tail_kernel(PO, PML, PMETA, VD, OUT, n_rows, HQ: tl.constexpr, S: tl.constexpr, BLOCK: tl.constexpr):
+    # out = sum_s 2^(m_s - M) O_s * (vd / sum_s 2^(m_s - M) l_s), M = max_s m_s, per compact row
+    # (tail unit tb, column c = 8 i + g): token pmeta[tb].tok0 + i, head 8 pmeta[tb].h + g, valid i < pmeta[tb].n
+    pid = tl.program_id(0)
+    rows = pid * BLOCK + tl.arange(0, BLOCK)
+    rmask = rows < n_rows
+    tb = rows // 128
+    c = rows % 128
+    tok0 = tl.load(PMETA + tb * 4, mask=rmask, other=0)
+    h = tl.load(PMETA + tb * 4 + 1, mask=rmask, other=0)
+    nvalid = tl.load(PMETA + tb * 4 + 2, mask=rmask, other=0)
+    i = c // 8
+    valid = rmask & (i < nvalid)
+    tok = tok0 + i
+    head = h * 8 + c % 8
+    d = tl.arange(0, 64)
+    m_max = tl.full([BLOCK], -1.0e30, tl.float32)
+    for s in tl.static_range(S):
+        m_s = tl.load(PML + (s * n_rows + rows) * 2, mask=rmask, other=-1.0e30)
+        m_max = tl.maximum(m_max, m_s)
+    o = tl.zeros([BLOCK, 64], tl.float32)
+    l = tl.zeros([BLOCK], tl.float32)
+    for s in tl.static_range(S):
+        m_s = tl.load(PML + (s * n_rows + rows) * 2, mask=rmask, other=-1.0e30)
+        l_s = tl.load(PML + (s * n_rows + rows) * 2 + 1, mask=rmask, other=0.0)
+        w = tl.exp2(m_s - m_max)
+        o_s = tl.load(PO + (s * n_rows + rows)[:, None] * 64 + d[None, :], mask=rmask[:, None], other=0.0)
+        o += w[:, None] * o_s
+        l += w * l_s
+    inv = tl.load(VD) / l
+    tl.store(OUT + (tok * HQ + head)[:, None] * 64 + d[None, :], (o * inv[:, None]).to(tl.bfloat16), mask=valid[:, None])
+
+
+def _merge_tail(po, pml, pmeta, r_units, vd, out, hk):
+    # the kernel packs split s of tail unit tb at row (s * r_units + tb) * 128 + column, dense in r_units
+    s = po.shape[0]
+    n_rows = r_units * 128
+    _merge_tail_kernel[(triton.cdiv(n_rows, 32),)](po, pml, pmeta, vd, out, n_rows, HQ=GQA * hk, S=s, BLOCK=32, num_warps=4)

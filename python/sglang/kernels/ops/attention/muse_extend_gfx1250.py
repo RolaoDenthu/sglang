@@ -272,22 +272,26 @@ CONFIG_WINDOW = dict(STAGES=2)
 
 @triton.jit
 def _q_absmax_kernel(
-    Q, AMAX, n_rows, stride_q, W: tl.constexpr, BW: tl.constexpr, BLOCK_R: tl.constexpr
+    Q, PART, n_rows, stride_q, W: tl.constexpr, BW: tl.constexpr, BLOCK_R: tl.constexpr
 ):
-    r = tl.program_id(0) * BLOCK_R + tl.arange(0, BLOCK_R)
+    # one partial max per program: an atomic_max on a single address from every program serializes at L2
+    # (115 us for a 67 MB Q on MI355X vs 25 us this way; the max is order-free, so the result is the same)
+    pid = tl.program_id(0)
+    r = pid * BLOCK_R + tl.arange(0, BLOCK_R)
     c = tl.arange(0, BW)
     q = tl.load(
         Q + r[:, None] * stride_q + c[None, :],
         mask=(r < n_rows)[:, None] & (c < W)[None, :],
         other=0.0,
     )
-    tl.atomic_max(AMAX, tl.max(tl.max(tl.abs(q.to(tl.float32)), axis=1), axis=0))
+    tl.store(PART + pid, tl.max(tl.max(tl.abs(q.to(tl.float32)), axis=1), axis=0))
 
 
 @triton.jit
 def _q_fp8_kernel(
     Q,
-    AMAX,
+    PART,
+    n_part,
     OUT,
     DESCALE,
     n_rows,
@@ -295,10 +299,13 @@ def _q_fp8_kernel(
     W: tl.constexpr,
     BW: tl.constexpr,
     BLOCK_R: tl.constexpr,
+    NP: tl.constexpr,
 ):
     pid = tl.program_id(0)
+    i = tl.arange(0, NP)
+    amax = tl.max(tl.load(PART + i, mask=i < n_part, other=0.0), axis=0)
     # torch divides by a Python scalar as a multiply by its fp32 reciprocal
-    descale = tl.maximum(tl.load(AMAX) * (1.0 / 448.0), 1e-12)
+    descale = tl.maximum(amax * (1.0 / 448.0), 1e-12)
     if pid == 0:
         tl.store(DESCALE, descale)
     r = pid * BLOCK_R + tl.arange(0, BLOCK_R)
@@ -311,19 +318,29 @@ def _q_fp8_kernel(
     tl.store(OUT + r[:, None] * W + c[None, :], q, mask=mask)
 
 
-def quantize_q_fp8(q: torch.Tensor, heads: int, block_rows: int = 8):
+def quantize_q_fp8(q: torch.Tensor, heads: int, block_rows: int = 8, part_rows: int = 32):
     """Per-tensor FP8 E4M3 of the extend query ``q`` [tokens, heads * head_dim] (rows may be strided): returns
     ([tokens, heads, head_dim] FP8, descale [1] fp32), equal to ``(q.abs().amax().float() / 448).clamp_min(1e-12)``
     and ``(q.float() / descale).to(fp8)`` in two passes instead of six torch kernels and a contiguous copy."""
     n, w = q.shape
-    amax = torch.zeros(1, dtype=torch.float32, device=q.device)
+    n_part = triton.cdiv(n, part_rows)
+    part = torch.empty(n_part, dtype=torch.float32, device=q.device)
     descale = torch.empty(1, dtype=torch.float32, device=q.device)
     out = torch.empty((n, w), dtype=torch.float8_e4m3fn, device=q.device)
-    grid = (triton.cdiv(n, block_rows),)
     bw = triton.next_power_of_2(w)
-    _q_absmax_kernel[grid](q, amax, n, q.stride(0), W=w, BW=bw, BLOCK_R=block_rows)
-    _q_fp8_kernel[grid](
-        q, amax, out, descale, n, q.stride(0), W=w, BW=bw, BLOCK_R=block_rows
+    _q_absmax_kernel[(n_part,)](q, part, n, q.stride(0), W=w, BW=bw, BLOCK_R=part_rows)
+    _q_fp8_kernel[(triton.cdiv(n, block_rows),)](
+        q,
+        part,
+        n_part,
+        out,
+        descale,
+        n,
+        q.stride(0),
+        W=w,
+        BW=bw,
+        BLOCK_R=block_rows,
+        NP=triton.next_power_of_2(n_part),
     )
     return out.view(n, heads, w // heads), descale
 
