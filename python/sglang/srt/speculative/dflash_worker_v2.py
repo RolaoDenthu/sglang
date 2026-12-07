@@ -1717,28 +1717,32 @@ class DFlashWorkerV2(BaseSpecWorker):
         *,
         req_pool_indices: torch.Tensor,
         prefix_lens: torch.Tensor,
-        draft_prefix_lens: torch.Tensor,
         verify_out_cache_loc_2d: torch.Tensor,
         bs: int,
         block_size: int,
-    ) -> None:
+    ) -> torch.Tensor:
         """Write the draft-local compact req->token rows: the committed suffix
-        window at [0, draft_prefix_len) plus the verify block slots after it."""
-        suffix_start = prefix_lens.to(torch.int64) - draft_prefix_lens.to(torch.int64)
+        window at [0, draft_prefix_len) plus the verify block slots after it;
+        returns the draft prefix lengths."""
         full_to_swa = self._draft_kv_full_to_swa_mapping()
         if self._use_triton_compact_rebuild:
-            rebuild_compact_draft_req_to_token_func(
+            draft_prefix_lens = rebuild_compact_draft_req_to_token_func(
                 draft_req_to_token=self.draft_model_runner.req_to_token_pool.req_to_token,
                 target_req_to_token=self.model_runner.req_to_token_pool.req_to_token,
                 req_pool_indices=req_pool_indices,
-                suffix_start=suffix_start,
-                draft_prefix_lens=draft_prefix_lens,
+                seq_lens=prefix_lens,
                 verify_out_cache_loc_2d=verify_out_cache_loc_2d,
                 batch_size=bs,
                 block_size=block_size,
+                window=int(self.draft_window_size),
+                page=max(self._draft_compact_page_size, 1),
                 full_to_swa=full_to_swa,
             )
         else:
+            draft_prefix_lens = self._compute_compact_draft_seq_lens(prefix_lens)
+            suffix_start = prefix_lens.to(torch.int64) - draft_prefix_lens.to(
+                torch.int64
+            )
             suffix_cache_loc = self._gather_req_to_token_segments(
                 req_to_token=self.model_runner.req_to_token_pool.req_to_token,
                 req_pool_indices=req_pool_indices,
@@ -1768,6 +1772,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 verify_out_cache_loc_2d.reshape(-1),
                 bs,
             )
+        return draft_prefix_lens
 
     def _draft_kv_full_to_swa_mapping(self) -> Optional[torch.Tensor]:
         """The target's full->SWA id table when the draft pool's rows are the
@@ -3430,16 +3435,14 @@ class DFlashWorkerV2(BaseSpecWorker):
         seq_lens_cpu = self._draft_seq_lens_cpu_buf[:bs]
         if self.use_compact_draft_cache:
             # Rebuild the draft-local sliding-window view from committed target state.
-            draft_prefix_lens = self._compute_compact_draft_seq_lens(prefix_lens)
             self._fill_compact_seq_lens_cpu_bound(
                 batch_seq_lens_cpu=batch.seq_lens_cpu,
                 nxt_kv_lens_cpu=draft_input.nxt_kv_lens_cpu,
                 out=seq_lens_cpu,
             )
-            self._rebuild_compact_draft_cache(
+            draft_prefix_lens = self._rebuild_compact_draft_cache(
                 req_pool_indices=batch.req_pool_indices,
                 prefix_lens=prefix_lens,
-                draft_prefix_lens=draft_prefix_lens,
                 verify_out_cache_loc_2d=verify_out_cache_loc_2d,
                 bs=bs,
                 block_size=block_size,

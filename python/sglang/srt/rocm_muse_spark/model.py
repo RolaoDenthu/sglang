@@ -47,6 +47,7 @@ from sglang.kernels.ops.gemm.fp8_prefill_gemm import (
     fp8_prefill_gemm,
     fp8_prefill_gemm_applies,
     quantize_rows_fp8,
+    warm_hipblaslt_widths,
 )
 from sglang.kernels.ops.gemm.fp8w_small_m_gemm import (
     fp8_gemm,
@@ -95,6 +96,7 @@ from sglang.srt.layers.vocab_parallel_embedding import (
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.rocm_muse_spark import (
+    attn_allreduce_boundary,
     finalize_allreduce,
     mxfp4_moe,
     registered_allreduce,
@@ -178,6 +180,7 @@ class MuseSpark1xLogitsProcessor(OSSLogitsProcessor):
 
 
 _FINALIZE_AR_PUSH = envs.SGLANG_ROCM_MUSE_FINALIZE_AR_PUSH.get()
+_ATTN_AR_BOUNDARY = envs.SGLANG_ROCM_MUSE_ATTN_AR_BOUNDARY.get()
 
 
 def _is_rocm() -> bool:
@@ -1691,6 +1694,8 @@ class MuseSpark1xDecoderLayer(nn.Module):
             self.post_attention_residual_gate,
             self.pre_feedforward_layernorm,
         )
+        # the attention all-reduce fused with this boundary (post_load_weights), None off that path
+        self._attn_ar_boundary = None
 
     @staticmethod
     def _is_moe_layer(config: MuseSparkTextConfig, layer_idx: int) -> bool:
@@ -1714,6 +1719,7 @@ class MuseSpark1xDecoderLayer(nn.Module):
             self.self_attn_input_norm(stream) if attn_input is None else attn_input
         )
         prefill_fp8 = _prefill_fp8_rows(forward_batch, attn_input.shape[0])
+        fused_ar = False
         if sp is not None and not sp.verify and ulysses_prepared(self.self_attn):
             attn_output = ulysses_attention(
                 self.self_attn,
@@ -1732,12 +1738,25 @@ class MuseSpark1xDecoderLayer(nn.Module):
             )
             attn_output = sp_reduce_scatter(partial, sp.padded, push=sp.verify)
         else:
+            fused_ar = (
+                self._attn_ar_boundary is not None
+                and (
+                    forward_batch.forward_mode.is_decode()
+                    or forward_batch.forward_mode.is_target_verify()
+                )
+                and self._attn_ar_boundary.applies(attn_input.shape[0])
+                and stream.dtype == torch.float32
+            )
             attn_output = self.self_attn(
-                positions, attn_input, forward_batch, x_fp8=attn_input_fp8
+                positions,
+                attn_input,
+                forward_batch,
+                reduce=not fused_ar,
+                x_fp8=attn_input_fp8,
             )
         target_verify = forward_batch.forward_mode.is_target_verify()
         ffn_input_fp8 = None
-        if (
+        want_fp8 = (
             _DENSE_FP8
             and self.is_moe_layer
             and (
@@ -1751,7 +1770,14 @@ class MuseSpark1xDecoderLayer(nn.Module):
                     and fp8_prefill_gemm_applies(attn_output, self._pooler_fp8_weight())
                 )
             )
-        ):
+        )
+        if fused_ar:
+            ffn_input, stream, fp8, scale = self._attn_ar_boundary(
+                attn_output, stream.contiguous(), self._fused_attn_boundary, want_fp8
+            )
+            if want_fp8:
+                ffn_input_fp8 = (fp8, scale)
+        elif want_fp8:
             # The FFN input's per-row FP8 copy feeds the joint router / pooler's FP8 pooler tiles (decode /
             # verify) or the FP8 pooler GEMM (prefill).
             ffn_input, stream, _, fp8, scale = self._fused_attn_boundary.forward_fp8(
@@ -2629,6 +2655,22 @@ class MuseSparkTextForCausalLM(nn.Module):
             )
             for layer in self.model.layers:
                 layer.self_attn.registered_ar = ar if ar.ca is not None else None
+        tp = get_parallel().tp_group
+        if (
+            _ATTN_AR_BOUNDARY
+            and _is_rocm()
+            and tp.world_size in (4, 8)
+            and all(
+                attn_allreduce_boundary.boundary_supported(layer._fused_attn_boundary)
+                for layer in self.model.layers
+            )
+        ):
+            # collective and allocating: at load, never under graph capture
+            op = attn_allreduce_boundary.ensure_attn_allreduce_boundary(
+                tp.cpu_group, next(self.parameters()).device
+            )
+            for layer in self.model.layers:
+                layer._attn_ar_boundary = op
         if _TLX_ROUTER_GEMM:
             for moe in moe_layers:
                 if moe.router_in_fp32:
@@ -2674,6 +2716,16 @@ class MuseSparkTextForCausalLM(nn.Module):
         if _PREFILL_DENSE_FP8:
             for moe in moe_layers:
                 _prepare_prefill_fp8_projections(moe)
+            attn = self.model.layers[0].self_attn
+            projs = (
+                (moe_layers[0].pre_expert_proj, moe_layers[0].post_expert_proj)
+                if moe_layers
+                else ()
+            )
+            warm_hipblaslt_widths(
+                [attn.ulysses_qkv_fp8, attn.ulysses_o_fp8]
+                + [p.small_m_fp8_weight for p in projs if p is not None]
+            )
         for layer in self.model.layers:
             for residual in (
                 layer.post_attention_residual_gate,

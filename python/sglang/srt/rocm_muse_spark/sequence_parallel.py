@@ -35,6 +35,7 @@ import triton.language as tl
 
 from sglang.kernels.ops.gemm.fp8_prefill_gemm import (
     fp8_prefill_gemm,
+    fp8_prefill_gemm_into,
     quantize_head_rows_fp8,
     quantize_rows_fp8,
 )
@@ -763,15 +764,6 @@ def _o_projection(attention, heads: torch.Tensor, gate: torch.Tensor) -> torch.T
     return F.linear(heads.transpose(0, 1).reshape(rows, -1), attention.ulysses_o_weight)
 
 
-def _fp8_prefill_gemm_into(out, xq, xs, fp8_weight) -> None:
-    """``fp8_prefill_gemm`` written into ``out``, a row block of a preallocated output: the same aiter CK call
-    (no tuned config for these shapes, so no split-K)."""
-    from aiter import gemm_a8w8_ck
-
-    wq, ws = fp8_weight
-    gemm_a8w8_ck(xq, wq, xs.view(-1, 1), ws.view(-1, 1), out, None, 0)
-
-
 def _ulysses_attention_local_gate(
     attention, qkv, positions, forward_batch, sp: SPShape, group
 ) -> torch.Tensor:
@@ -918,7 +910,7 @@ def _pipelined_o_projection(attention, out, gates, group, o_chunks, hidden):
         heads.record_stream(main)
         xq, xs = _gated_heads_fp8(attention, heads, gate)
         # Written in place: a per-chunk copy runs at a sixth of its speed next to the RCCL kernels.
-        _fp8_prefill_gemm_into(result[lo:hi], xq, xs, attention.ulysses_o_fp8)
+        fp8_prefill_gemm_into(result[lo:hi], xq, xs, attention.ulysses_o_fp8)
     return result
 
 
