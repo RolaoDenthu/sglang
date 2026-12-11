@@ -59,6 +59,7 @@ ULYSSES_QKV_MIN_TAIL_ROWS = 1536
 
 _PREFILL_SP = envs.SGLANG_ROCM_MUSE_PREFILL_SP.get()
 _PREFILL_ULYSSES = envs.SGLANG_ROCM_MUSE_PREFILL_ULYSSES.get()
+_FUSED_SP_EMBED = envs.SGLANG_ROCM_MUSE_FUSED_SP_EMBED.get()
 _ULYSSES_LOCAL_GATE = envs.SGLANG_ROCM_MUSE_ULYSSES_LOCAL_GATE.get()
 _ULYSSES_PIPELINE = envs.SGLANG_ROCM_MUSE_ULYSSES_PIPELINE.get()
 _comm_stream = None
@@ -113,6 +114,47 @@ def sp_shard(stream: torch.Tensor, sp: SPShape) -> torch.Tensor:
         # (F.pad copies the whole stream even for a zero pad.)
         stream = F.pad(stream, (0, 0, 0, sp.padded - sp.num_tokens))
     return stream.tensor_split(group.world_size)[group.rank_in_group].contiguous()
+
+
+# Fused SP embedding (SGLANG_ROCM_MUSE_FUSED_SP_EMBED, rocm_muse_spark/fused_sp_embed.py): an SP prefill reads
+# this rank's token shard straight from the owning ranks' peer-mapped vocab shards, one HIP kernel, instead of the
+# local-shard lookup of every token + the [padded, H] reduce-scatter; bitwise the reduce-scatter's rows.
+_sp_embed = None
+
+
+def build_fused_sp_embed(embed) -> None:
+    """Collective over the TP group (every rank, after the weights load): map every rank's vocab shard.
+
+    Fails loudly but softly: a refused gate (non-uniform / quantized / non-bf16 shards, added vocab, an allocation
+    hipIpc cannot export) is logged as an error on every rank and SP prefills keep the lookup + reduce-scatter.
+    """
+    global _sp_embed
+    if not (_FUSED_SP_EMBED and _PREFILL_SP) or _sp_embed is not None:
+        return
+    group = get_parallel().tp_group
+    if group.world_size == 1:
+        return
+    from sglang.srt.rocm_muse_spark.fused_sp_embed import build
+
+    try:
+        _sp_embed = build(embed, group)
+    except RuntimeError as e:
+        logger.error(
+            "SGLANG_ROCM_MUSE_FUSED_SP_EMBED=1 but the fused SP embedding is "
+            "unavailable; SP prefills keep the vocab-shard lookup + reduce-scatter "
+            "path: %s",
+            e,
+        )
+
+
+def sp_embed_shard(input_ids: torch.Tensor, sp: SPShape) -> torch.Tensor | None:
+    """This rank's ``[padded / TP, H]`` bf16 embedding rows of an SP prefill from the fused gather, or None (the
+    caller then looks up + reduce-scatters). Padding rows (ids -1) come back zero, as the reduce-scatter's."""
+    if _sp_embed is None or sp.verify or not _sp_embed.can_handle(sp.padded):
+        return None
+    if sp.padded != input_ids.shape[0]:
+        input_ids = F.pad(input_ids, (0, sp.padded - input_ids.shape[0]), value=-1)
+    return _sp_embed.forward(input_ids)
 
 
 def sp_gather(shard: torch.Tensor, rows: int, push: bool = False) -> torch.Tensor:

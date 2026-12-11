@@ -112,7 +112,9 @@ from sglang.srt.rocm_muse_spark.layers import (
 from sglang.srt.rocm_muse_spark.muse_qk_norm import fused_qk_norm, qk_norm_supported
 from sglang.srt.rocm_muse_spark.sequence_parallel import (
     SPShape,
+    build_fused_sp_embed,
     prepare_ulysses,
+    sp_embed_shard,
     sp_gather,
     sp_gather_routed,
     sp_gather_routed_mx,
@@ -1941,13 +1943,17 @@ class MuseSpark1xModel(nn.Module):
         if input_embeds is not None:
             hidden_states = input_embeds
         elif sp is not None and self.embed_tokens.tp_size > 1:
-            # Each token's row comes from one vocab shard: reduce-scatter the local lookups straight to this rank's
-            # token shard (the same sums as the all-reduce), so the norm and cast below run on the shard only.
-            hidden_states = sp_reduce_scatter(
-                self.embed_tokens._embed_local_shard(input_ids),
-                sp.padded,
-                push=sp.verify,
-            )
+            # Each token's row comes from one vocab shard. Fused SP embedding (SGLANG_ROCM_MUSE_FUSED_SP_EMBED):
+            # read this rank's token shard straight from the owning ranks' peer-mapped shards; otherwise
+            # reduce-scatter the local lookups to this rank's token shard (the same sums as the all-reduce).
+            # Either way the norm and cast below run on the shard only.
+            hidden_states = sp_embed_shard(input_ids, sp)
+            if hidden_states is None:
+                hidden_states = sp_reduce_scatter(
+                    self.embed_tokens._embed_local_shard(input_ids),
+                    sp.padded,
+                    push=sp.verify,
+                )
         else:
             hidden_states = self.embed_tokens(input_ids)
         if input_embeds is None and self.embed_norm is not None:
@@ -2586,6 +2592,9 @@ class MuseSparkTextForCausalLM(nn.Module):
             ensure = getattr(op, "_ensure_cached_weights", None)
             if ensure is not None:
                 ensure(torch.bfloat16)
+        # Fused SP embedding: peer-map every rank's vocab shard now that the weights are final (collective over
+        # the TP group; no-op unless SGLANG_ROCM_MUSE_FUSED_SP_EMBED=1).
+        build_fused_sp_embed(self.model.embed_tokens)
 
 
 __all__ = [
