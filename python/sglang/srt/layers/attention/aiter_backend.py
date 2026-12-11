@@ -105,11 +105,13 @@ try:
         muse_extend_attention_gfx1250,
         muse_extend_gfx1250_applies,
         quantize_q_fp8,
+        quantize_q_fp8_from_partials,
     )
 except ImportError:
     muse_extend_attention_gfx1250 = None
     muse_extend_gfx1250_applies = None
     quantize_q_fp8 = None
+    quantize_q_fp8_from_partials = None
 try:
     from sglang.kernels.ops.attention.muse_extend_fly_gfx1250 import (
         muse_extend_attention_fly_gfx1250,
@@ -322,6 +324,37 @@ intra_batch_mode = True if _use_mla_ps_kernel else False
 
 # Muse Spark extend: FP8 Q on full layers from this many query tokens.
 _MUSE_EXTEND_FP8_MIN_Q = 256
+
+
+class MusePrefillQAbsmax:
+    """Hand-off from the Muse prefill QK-norm / RoPE / FP8 KV-store kernel (rocm_muse_spark.attention_kv_write) to
+    the extend's per-tensor Q quantization: the per-block |q| maxima of the BF16 Q that kernel wrote, so
+    ``_forward_extend_unified`` skips its absmax pass. Matched on the Q storage, so a Q that was copied, sliced
+    or replaced on the way (padded rows, a non-dense view) takes the unfused quantization."""
+
+    def __init__(self):
+        self.q: Optional[torch.Tensor] = None
+        self.partials: Optional[torch.Tensor] = None
+
+    def offer(self, q: torch.Tensor, partials: torch.Tensor) -> None:
+        self.q, self.partials = q, partials
+
+    def clear(self) -> None:
+        self.q = self.partials = None
+
+    def take(self, q: torch.Tensor) -> Optional[torch.Tensor]:
+        offered = self.q
+        if (
+            offered is None
+            or q.dtype != offered.dtype
+            or q.numel() != offered.numel()
+            or q.data_ptr() != offered.data_ptr()
+        ):
+            return None
+        return self.partials
+
+
+MUSE_PREFILL_Q_ABSMAX = MusePrefillQAbsmax()
 # Full-layer GQA-folded verify (when the two-KV-head kernel is off): batch
 # floor, splits, BN, warps. 12 x 20K-120K contexts: 166 us vs 238 us for the 3D path.
 _MUSE_VERIFY_FULL_GQA = (8, 64, 64, 4)
@@ -2134,7 +2167,17 @@ class AiterAttnBackend(AttentionBackend):
             # Muse Spark A8 extend: FP8 Q with a per-tensor scale computed on the
             # device (no host sync) against the FP8 KV cache, as B200's trtllm_mha
             # runs it when the KV cache is FP8.
-            if quantize_q_fp8 is not None and fp8_dtype == torch.float8_e4m3fn:
+            q_absmax = (
+                MUSE_PREFILL_Q_ABSMAX.take(q_u)
+                if quantize_q_fp8_from_partials is not None
+                else None
+            )
+            if q_absmax is not None and fp8_dtype == torch.float8_e4m3fn:
+                # the fused prefill QK kernel already reduced |q| per token block
+                q_u, q_descale = quantize_q_fp8_from_partials(
+                    q_u.view(q_u.shape[0], -1), layer.tp_q_head_num, q_absmax
+                )
+            elif quantize_q_fp8 is not None and fp8_dtype == torch.float8_e4m3fn:
                 q_u, q_descale = quantize_q_fp8(
                     q_u.view(q_u.shape[0], -1), layer.tp_q_head_num
                 )
