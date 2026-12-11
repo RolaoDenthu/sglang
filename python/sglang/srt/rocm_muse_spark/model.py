@@ -112,18 +112,23 @@ from sglang.srt.rocm_muse_spark.layers import (
 )
 from sglang.srt.rocm_muse_spark.muse_qk_norm import fused_qk_norm, qk_norm_supported
 from sglang.srt.rocm_muse_spark.sequence_parallel import (
+    SpLastRows,
     SPShape,
     prepare_ulysses,
     sp_gather,
     sp_gather_routed,
     sp_gather_routed_mx,
     sp_gather_rows,
+    sp_gather_slots,
+    sp_last_rows,
     sp_logits_rows,
     sp_push_target,
     sp_reduce_scatter,
     sp_reduce_scatter_pushed,
+    sp_reduce_slots,
     sp_attend,
     sp_attn_tail,
+    sp_rows_scatter,
     sp_scatter_rows,
     sp_shape,
     sp_shard,
@@ -512,6 +517,11 @@ _SP_ATTN_TAIL = (
     envs.SGLANG_ROCM_MUSE_LAST_LAYER_ATTN_TAIL.get() and mxfp4_moe._is_gfx1250()
 )
 _SP_ATTN_TAIL_OVER_FLY = envs.SGLANG_ROCM_MUSE_LAST_LAYER_ATTN_TAIL_OVER_FLY.get()
+# SP prefill: the whole last layer from its O projection on, on the logits rows alone (sequence_parallel.SpLastRows,
+# MuseSpark1xDecoderLayer._sp_last_rows). gfx1250 only, like the logits rows.
+_LAST_LAYER_ROWS = (
+    envs.SGLANG_ROCM_MUSE_LAST_LAYER_ROWS.get() and mxfp4_moe._is_gfx1250()
+)
 # The fused unpooler + FFN boundary on the TLX mm and norm_residual_norm (gfx950).
 _TLX_BOUNDARY_NORM = envs.SGLANG_USE_TLX_BOUNDARY_NORM.get()
 # FP32 router logits on tlx.ops.router_gemm, ahead of the GEMV / tuned / torch paths it beats at every M.
@@ -1270,12 +1280,17 @@ class MuseSpark1xMoE(nn.Module):
         sp: SPShape | None = None,
         x_fp8: tuple[torch.Tensor, torch.Tensor] | None = None,
         prefill_fp8: bool = False,
+        sp_rows: SpLastRows | None = None,
     ) -> torch.Tensor:
         """MoE on ``hidden_states``; under sequence parallelism (``sp``) they are this
         rank's token shard and so is the result. ``skip_post_expert_proj`` returns the
         reduced expert output before the unpooler (fused into the next boundary).
         ``x_fp8`` = (per-row FP8 copy, scales) of ``hidden_states`` for the FP8 pooler;
-        ``prefill_fp8`` runs the pooler / unpooler on their FP8 copies (prefill widths)."""
+        ``prefill_fp8`` runs the pooler / unpooler on their FP8 copies (prefill widths).
+        ``sp_rows`` (SGLANG_ROCM_MUSE_LAST_LAYER_ROWS): ``hidden_states`` hold only the
+        logits rows as this rank's slots; see ``_forward_sp_last_rows``."""
+        if sp_rows is not None:
+            return self._forward_sp_last_rows(hidden_states, sp, sp_rows)
         quantize_a4 = sp is None and self.uses_compact_a4(
             hidden_states.shape[0], target_verify
         )
@@ -1546,6 +1561,29 @@ class MuseSpark1xMoE(nn.Module):
             return None
         return sp.logits_rows
 
+    def _forward_sp_last_rows(
+        self, hidden_states: torch.Tensor, sp: SPShape, sp_rows: SpLastRows
+    ) -> torch.Tensor:
+        """SGLANG_ROCM_MUSE_LAST_LAYER_ROWS: the last layer's MoE on the logits rows alone (``SpLastRows`` slots;
+        a slot this rank does not hold is a placeholder no one reads). Router, pooler and routing on the slots;
+        the BF16 experts then see every logits row (each from its owner, ``sp_gather_slots``) with the wide
+        batch's tile (``tile_rows``, bitwise the wide run's rows); their partials are summed in fp32 in rank
+        order on every rank (``sp_reduce_slots``, one all-gather of [n, H] in place of the zero-filled
+        reduce-scatter of every shard row); then the unpooler on the slots. The expert-load counters are not
+        touched (``_sp_last_rows`` waits for the placement)."""
+        topk_scores, topk_ids, expert_input, quantized = self.route(hidden_states)
+        if quantized is not None:
+            raise RuntimeError(
+                "SGLANG_ROCM_MUSE_LAST_LAYER_ROWS: the last layer's experts quantize their input"
+            )
+        expert_input, topk_ids, topk_scores = sp_gather_slots(
+            [expert_input, topk_ids, topk_scores], sp_rows
+        )
+        partial = self.run_experts(
+            expert_input, topk_scores, topk_ids, False, False, tile_rows=sp.padded
+        )
+        return self.unpool(sp_reduce_slots(partial))
+
     def run_experts(
         self,
         expert_input,
@@ -1728,6 +1766,9 @@ class MuseSpark1xDecoderLayer(nn.Module):
         # SP last-layer attention tail (SGLANG_ROCM_MUSE_LAST_LAYER_ATTN_TAIL): every token's K/V is stored, the
         # attention runs on each request's trailing query tile
         tail = self._sp_attn_tail(sp, forward_batch)
+        # SGLANG_ROCM_MUSE_LAST_LAYER_ROWS: from the O projection on, only the logits rows (every row's KV is
+        # still stored)
+        sp_rows = self._sp_last_rows(sp, ffn_boundary)
         if sp is not None and not sp.verify and ulysses_prepared(self.self_attn):
             attn_output = ulysses_attention(
                 self.self_attn,
@@ -1737,7 +1778,12 @@ class MuseSpark1xDecoderLayer(nn.Module):
                 sp,
                 x_fp8=attn_input_fp8,
                 tail=tail,
+                o_rows=None if sp_rows is None else sp_rows.local,
             )
+            if sp_rows is not None:
+                # the logits rows of the residual stream; the rest of the layer runs on these slots (BF16 widths)
+                stream = stream.index_select(0, sp_rows.local)
+                prefill_fp8 = False
         elif sp is not None:
             partial = self.self_attn(
                 positions,
@@ -1832,10 +1878,25 @@ class MuseSpark1xDecoderLayer(nn.Module):
                 sp=sp,
                 x_fp8=ffn_input_fp8,
                 prefill_fp8=prefill_fp8,
+                sp_rows=sp_rows,
             )
             if self.is_moe_layer
             else self.mlp(ffn_input)
         )
+        if sp_rows is not None:
+            # The FFN boundary (post-FFN norm, gated residual, final norm) on the slots, then back to this rank's
+            # shard rows (zeros on the rows no one reads) for the logits stage.
+            next_attn_input, stream, _ = ffn_boundary.forward(
+                stream,
+                ffn_output,
+                branch_dtype=torch.bfloat16,
+                pre_norm_dtype=pre_norm_dtype,
+            )
+            return (
+                sp_rows_scatter(stream, sp_rows),
+                sp_rows_scatter(next_attn_input, sp_rows),
+                None,
+            )
         if ffn_boundary is None:
             return self.post_feedforward_residual_gate(
                 stream, self.post_feedforward_layernorm(ffn_output)
@@ -1896,6 +1957,33 @@ class MuseSpark1xDecoderLayer(nn.Module):
         ):
             return None
         return sp_attn_tail(forward_batch)
+
+    def _sp_last_rows(
+        self, sp: SPShape | None, ffn_boundary: FusedPostNormResidualPreNorm | None
+    ) -> SpLastRows | None:
+        """SGLANG_ROCM_MUSE_LAST_LAYER_ROWS: this forward's logits rows as this rank's slots (``sp_last_rows``),
+        or None to run every row: only the last layer's MoE on a Ulysses SP prefill (its output all-to-all hands
+        each rank all heads of its own rows, so the O projection is row-local), with the logits rows, the BF16
+        fused experts (``MuseSpark1xMoE._sp_logits_rows``), the final FFN boundary, and once the expert-load
+        counters no longer feed the placement."""
+        if not (
+            _LAST_LAYER_ROWS
+            and sp is not None
+            and not sp.verify
+            and sp.logits_rows is not None
+            and self.is_moe_layer
+            and self.mlp._is_last_layer
+            and ffn_boundary is not None
+            and ulysses_prepared(self.self_attn)
+            and not _moe_counts_load(self.mlp)
+        ):
+            return None
+        if (
+            self.mlp._sp_logits_rows(sp, self.mlp.uses_a4w4(sp.padded, False), None)
+            is None
+        ):
+            return None
+        return sp_last_rows(sp)
 
     def self_attn_input_norm(self, stream: torch.Tensor) -> torch.Tensor:
         return self.self_attn.pre_attn_norm(stream).to(torch.bfloat16)

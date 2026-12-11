@@ -2750,6 +2750,13 @@ class Envs:
     # at rounding level). Both default off until validated.
     SGLANG_ROCM_MUSE_LAST_LAYER_ATTN_TAIL = EnvBool(False)
     SGLANG_ROCM_MUSE_LAST_LAYER_ATTN_TAIL_OVER_FLY = EnvBool(False)
+    # SP prefill, gfx1250, Ulysses: with the LOGITS_ROWS gate, the whole last decoder layer from its O projection
+    # on -- O GEMM, attention boundary, router / pooler, experts, unpooler, FFN boundary with the final norm --
+    # runs on the logits rows alone, each rank on the ones its shard holds; the experts' partials of those rows
+    # are summed in fp32 in rank order on every rank (one small all-gather) instead of the zero-filled
+    # reduce-scatter of every shard row. Same values up to the dense GEMMs' re-association at the smaller M (the
+    # experts keep the wide tile); every token's K/V is still stored. Default off until validated.
+    SGLANG_ROCM_MUSE_LAST_LAYER_ROWS = EnvBool(False)
     # Ulysses keeps the attention output gate on the token shard: the QKV all-to-all carries only q|k|v and the
     # per-head norm-gate runs after the output all-to-all (same kernel, same values); =0 sends the gate along.
     SGLANG_ROCM_MUSE_ULYSSES_LOCAL_GATE = EnvBool(True)
