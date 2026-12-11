@@ -49,6 +49,7 @@ from sglang.srt.layers.dp_attention import is_dp_attention_enabled
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.model_executor.forward_mode import ForwardMode
+
 try:
     from sglang.srt.rocm_muse_spark.mxfp4_moe import _mx_ru_quant
 except ImportError:  # no aiter (CPU-only hosts / unit tests): the MX gather kernels below are never launched
