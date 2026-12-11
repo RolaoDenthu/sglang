@@ -222,6 +222,10 @@ class ExpertPlacement:
         self.tokens += num_tokens
         if self.tokens >= MIN_TOKENS:
             self.placed = True
+            for moe in self.moes:
+                # The last layer's SP shortcuts (attention tail, logits rows) wait for this placement: from here
+                # on they may leave its prefill counts incomplete.
+                moe.expert_load_placed = True
             self.rebalance()
 
     def _zero_counts(self) -> None:

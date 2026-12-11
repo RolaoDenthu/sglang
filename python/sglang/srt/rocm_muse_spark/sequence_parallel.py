@@ -44,6 +44,7 @@ from sglang.kernels.ops.gemm.fp8w_small_m_gemm import quantize_weight
 from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import is_dp_attention_enabled
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.model_executor.forward_mode import ForwardMode
 try:
     from sglang.srt.rocm_muse_spark.mxfp4_moe import _mx_ru_quant
@@ -167,6 +168,74 @@ def sp_scatter_rows(
     out = kept.new_zeros((padded, *kept.shape[1:]))
     out.index_copy_(0, rows, kept)
     return out
+
+
+# SP last-layer attention tail (SGLANG_ROCM_MUSE_LAST_LAYER_ATTN_TAIL, METAMD recipe 71): when the logits are the
+# last decoder layer's only reader (``SPShape.logits_rows``), that layer stores every token's K/V but attends only
+# each request's trailing query tile (its rows from the last multiple of ATTN_TAIL_Q_TILE counted from its first
+# extend row) through the attention backend's ``forward_extend_trailing_rows``; the other rows' attention output is
+# zero (everything after it is row-local, and the experts already narrow to the logits rows). Bitwise for the kept
+# rows: they form the same query blocks of the extend kernel (ATTN_TAIL_Q_TILE is a multiple of its BLOCK_Q).
+ATTN_TAIL_Q_TILE = 128
+
+
+def sp_attn_tail_rows(
+    lens, tile: int = ATTN_TAIL_Q_TILE
+) -> tuple[list[int], list[int]] | None:
+    """(kept rows, their cu_seqlens_q) of an extend whose requests have ``lens`` query rows: each request's last
+    ``(n - 1) % tile + 1`` rows, so the kept rows start on a ``tile`` boundary from the request's first row. None
+    when every row would be kept (nothing to save) or a request has no row of its own."""
+    rows, cu, start = [], [0], 0
+    for n in lens:
+        if n <= 0:
+            return None
+        keep = (n - 1) % tile + 1
+        rows.extend(range(start + n - keep, start + n))
+        cu.append(cu[-1] + keep)
+        start += n
+    if cu[-1] == start:
+        return None
+    return rows, cu
+
+
+def sp_attn_tail(
+    forward_batch: ForwardBatch,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """``sp_attn_tail_rows`` of this extend as device tensors (rows int64, cu_seqlens_q int32), or None."""
+    lens = forward_batch.extend_seq_lens_cpu
+    if not lens:
+        return None
+    tail = sp_attn_tail_rows(lens)
+    if tail is None:
+        return None
+    rows, cu = tail
+    device = forward_batch.extend_seq_lens.device
+    return (
+        torch.tensor(rows, dtype=torch.int64, device=device),
+        torch.tensor(cu, dtype=torch.int32, device=device),
+    )
+
+
+def sp_attend(
+    attn,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    forward_batch: ForwardBatch,
+    tail=None,
+    save_kv_cache: bool = True,
+) -> torch.Tensor:
+    """The attention layer ``attn`` (RadixAttention) on every row of ``q`` [tokens, heads * head_dim], or, with
+    ``tail`` = (rows, cu_seqlens_q) from ``sp_attn_tail``, on the kept rows alone through the backend's
+    ``forward_extend_trailing_rows`` (every token's K/V is still stored); the other rows come back as zeros."""
+    if tail is None:
+        return attn(q, k, v, forward_batch, save_kv_cache=save_kv_cache)
+    rows, cu_seqlens_q = tail
+    q = q.reshape(q.shape[0], -1)
+    kept = get_attn_backend().forward_extend_trailing_rows(
+        q, k, v, attn, forward_batch, rows, cu_seqlens_q, save_kv_cache=save_kv_cache
+    )
+    return kept.new_zeros((q.shape[0], kept.shape[1])).index_copy_(0, rows, kept)
 
 
 def sp_shard(stream: torch.Tensor, sp: SPShape) -> torch.Tensor:
@@ -752,20 +821,22 @@ def ulysses_attention(
     forward_batch: ForwardBatch,
     sp: SPShape,
     x_fp8: tuple[torch.Tensor, torch.Tensor] | None = None,
+    tail=None,
 ) -> torch.Tensor:
     """Attention block for this rank's token shard ``x`` [padded / world, hidden]; returns its output rows.
-    ``x_fp8`` = (per-row FP8 copy of ``x``, scales) from the boundary kernel, for the FP8 QKV projection."""
+    ``x_fp8`` = (per-row FP8 copy of ``x``, scales) from the boundary kernel, for the FP8 QKV projection.
+    ``tail``: (rows, cu_seqlens_q) of the last layer's attention tail (``sp_attn_tail``), or None."""
     group = get_parallel().tp_group
     world, rows = group.world_size, x.shape[0]
     plan = _ulysses_chunk_plan(attention, rows)
     if plan is not None:
         return _ulysses_attention_pipelined(
-            attention, x, x_fp8, positions, forward_batch, sp, group, plan
+            attention, x, x_fp8, positions, forward_batch, sp, group, plan, tail
         )
     qkv = _qkv_projection(attention, x, x_fp8).view(rows, world, -1)
     if _ULYSSES_LOCAL_GATE:
         return _ulysses_attention_local_gate(
-            attention, qkv, positions, forward_batch, sp, group
+            attention, qkv, positions, forward_batch, sp, group, tail
         )
     # [rows, hidden] shard -> all-to-all -> [world * rows, q|k|v|gate of this rank's heads]
     qkv = _all_to_all(qkv.transpose(0, 1).contiguous(), group).view(world * rows, -1)
@@ -774,7 +845,7 @@ def ulysses_attention(
         dim=-1,
     )
     q, k = attention.qk_norm_rope(positions, q, k)
-    out = attention.attn(q, k, v, forward_batch)
+    out = sp_attend(attention.attn, q, k, v, forward_batch, tail)
     out = attention._fused_o_norm_gate.forward(out, o_gate)
     # [tokens, this rank's heads] -> all-to-all -> full O projection of this rank's token shard
     out = _pad_rows(out, sp.padded)
@@ -823,7 +894,7 @@ def _fp8_prefill_gemm_into(out, xq, xs, fp8_weight) -> None:
 
 
 def _ulysses_attention_local_gate(
-    attention, qkv, positions, forward_batch, sp: SPShape, group
+    attention, qkv, positions, forward_batch, sp: SPShape, group, tail=None
 ) -> torch.Tensor:
     """``ulysses_attention`` with the output gate kept on the token shard: the QKV all-to-all carries q|k|v only
     and the per-(token, head) norm-gate runs on the head-major output all-to-all result, so every gated value is
@@ -844,7 +915,7 @@ def _ulysses_attention_local_gate(
         [attention.q_size, attention.kv_size, attention.kv_size], dim=-1
     )
     q, k = attention.qk_norm_rope(positions, q, k)
-    out = attention.attn(q, k, v, forward_batch)
+    out = sp_attend(attention.attn, q, k, v, forward_batch, tail)
     # Padded rows enter the norm-gate as zeros and leave as zeros, as when they were padded after it.
     out = _pad_rows(out, sp.padded)
     heads = _all_to_all(out, group).view(world, rows, -1)
@@ -888,7 +959,7 @@ def _row_ranges(bounds: list[int]) -> list[tuple[int, int]]:
 
 
 def _ulysses_attention_pipelined(
-    attention, x, x_fp8, positions, forward_batch, sp: SPShape, group, plan
+    attention, x, x_fp8, positions, forward_batch, sp: SPShape, group, plan, tail=None
 ) -> torch.Tensor:
     """``_ulysses_attention_local_gate`` with both all-to-alls cut into row chunks of the shard (``plan``): every
     chunk's projections are row-local, so the result is bit-identical while the side stream moves one chunk as the
@@ -901,7 +972,7 @@ def _ulysses_attention_pipelined(
         [attention.q_size, attention.kv_size, attention.kv_size], dim=-1
     )
     q, k = attention.qk_norm_rope(positions, q, k)
-    out = attention.attn(q, k, v, forward_batch)
+    out = sp_attend(attention.attn, q, k, v, forward_batch, tail)
     out = _pad_rows(out, sp.padded)
     return _pipelined_o_projection(
         attention, out, gates, group, o_chunks=o_chunks, hidden=x.shape[1]

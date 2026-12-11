@@ -122,6 +122,8 @@ from sglang.srt.rocm_muse_spark.sequence_parallel import (
     sp_push_target,
     sp_reduce_scatter,
     sp_reduce_scatter_pushed,
+    sp_attend,
+    sp_attn_tail,
     sp_scatter_rows,
     sp_shape,
     sp_shard,
@@ -129,6 +131,7 @@ from sglang.srt.rocm_muse_spark.sequence_parallel import (
     ulysses_enabled,
     ulysses_prepared,
 )
+from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.runtime_context import get_context, get_exec, get_parallel
 
 logger = logging.getLogger(__name__)
@@ -503,6 +506,12 @@ _FUSED_UNPOOL_BOUNDARY = envs.SGLANG_ROCM_MUSE_FUSED_UNPOOL_BOUNDARY.get()
 _LAST_LAYER_LOGITS_ROWS = (
     envs.SGLANG_ROCM_MUSE_LAST_LAYER_LOGITS_ROWS.get() and mxfp4_moe._is_gfx1250()
 )
+# SP prefill: the last layer's attention on each request's trailing query tile only (sequence_parallel.sp_attn_tail,
+# the backend's forward_extend_trailing_rows); needs the logits rows above. gfx1250 only (its Triton extend kernel).
+_SP_ATTN_TAIL = (
+    envs.SGLANG_ROCM_MUSE_LAST_LAYER_ATTN_TAIL.get() and mxfp4_moe._is_gfx1250()
+)
+_SP_ATTN_TAIL_OVER_FLY = envs.SGLANG_ROCM_MUSE_LAST_LAYER_ATTN_TAIL_OVER_FLY.get()
 # The fused unpooler + FFN boundary on the TLX mm and norm_residual_norm (gfx950).
 _TLX_BOUNDARY_NORM = envs.SGLANG_USE_TLX_BOUNDARY_NORM.get()
 # FP32 router logits on tlx.ops.router_gemm, ahead of the GEMV / tuned / torch paths it beats at every M.
@@ -809,9 +818,11 @@ class MuseSpark1xAttention(nn.Module):
         forward_batch: ForwardBatch,
         reduce: bool = True,
         x_fp8: tuple[torch.Tensor, torch.Tensor] | None = None,
+        tail=None,
     ) -> torch.Tensor:
         """``x_fp8`` = (per-row FP8 copy, scales) of ``hidden_states`` from the boundary kernel: the QKV projection
-        runs on the FP8 weight copy when both exist for this width."""
+        runs on the FP8 weight copy when both exist for this width. ``tail``: (rows, cu_seqlens_q) of the SP
+        last-layer attention tail (``sp_attn_tail``): attention on those rows only, every row's K/V stored."""
         if hidden_states.shape[0] == 0:
             return hidden_states
         prefill_fp8 = _prefill_fp8_rows(forward_batch, hidden_states.shape[0])
@@ -867,7 +878,9 @@ class MuseSpark1xAttention(nn.Module):
         )
         VERIFY_REDUCE_DEFERRAL.requested = defer
         try:
-            output = self.attn(q, k, v, forward_batch, save_kv_cache=not kv_written)
+            output = sp_attend(
+                self.attn, q, k, v, forward_batch, tail, save_kv_cache=not kv_written
+            )
         finally:
             VERIFY_REDUCE_DEFERRAL.requested = False
         state = VERIFY_REDUCE_DEFERRAL.take() if defer else None
@@ -1309,12 +1322,12 @@ class MuseSpark1xMoE(nn.Module):
             if logits_rows is not None:
                 # Last layer (SGLANG_ROCM_MUSE_LAST_LAYER_LOGITS_ROWS): only the rows the logits read are gathered
                 # and run, the other rows reduce-scatter zeros; the load counter still sees every row.
-                if self.expert_load is not None:
+                if _moe_counts_load(self):
                     ids = sp_gather(topk_ids, rows).view(-1)
                     self.expert_load.index_add_(
                         0, ids, torch.ones_like(ids, dtype=torch.int32)
                     )
-                    counted = True
+                counted = True
                 expert_input = sp_gather_rows(expert_input, logits_rows)
                 topk_ids = sp_gather_rows(topk_ids, logits_rows)
                 topk_scores = sp_gather_rows(topk_scores, logits_rows)
@@ -1712,6 +1725,9 @@ class MuseSpark1xDecoderLayer(nn.Module):
             self.self_attn_input_norm(stream) if attn_input is None else attn_input
         )
         prefill_fp8 = _prefill_fp8_rows(forward_batch, attn_input.shape[0])
+        # SP last-layer attention tail (SGLANG_ROCM_MUSE_LAST_LAYER_ATTN_TAIL): every token's K/V is stored, the
+        # attention runs on each request's trailing query tile
+        tail = self._sp_attn_tail(sp, forward_batch)
         if sp is not None and not sp.verify and ulysses_prepared(self.self_attn):
             attn_output = ulysses_attention(
                 self.self_attn,
@@ -1720,6 +1736,7 @@ class MuseSpark1xDecoderLayer(nn.Module):
                 forward_batch,
                 sp,
                 x_fp8=attn_input_fp8,
+                tail=tail,
             )
         elif sp is not None:
             partial = self.self_attn(
@@ -1727,6 +1744,7 @@ class MuseSpark1xDecoderLayer(nn.Module):
                 sp_gather(attn_input, sp.num_tokens, push=sp.verify),
                 forward_batch,
                 reduce=False,
+                tail=tail,
             )
             attn_output = sp_reduce_scatter(partial, sp.padded, push=sp.verify)
         else:
@@ -1858,6 +1876,27 @@ class MuseSpark1xDecoderLayer(nn.Module):
         )
         return stream, next_attn_input, None
 
+    def _sp_attn_tail(self, sp: SPShape | None, forward_batch: ForwardBatch):
+        """(rows, cu_seqlens_q) of the last layer's attention tail (``sp_attn_tail``), or None to attend every
+        row: only when the logits are the layer's sole reader (``sp.logits_rows``), its expert-load counters no
+        longer feed the first placement, and the backend's gfx1250 Triton extend serves this batch
+        (``can_attend_trailing_rows``)."""
+        if not (
+            _SP_ATTN_TAIL
+            and sp is not None
+            and not sp.verify
+            and sp.logits_rows is not None
+            and getattr(self.mlp, "_is_last_layer", False)
+            and not _moe_counts_load(self.mlp)
+        ):
+            return None
+        can_attend = getattr(get_attn_backend(), "can_attend_trailing_rows", None)
+        if can_attend is None or not can_attend(
+            self.self_attn.attn, forward_batch, sp.num_tokens, over_fly=_SP_ATTN_TAIL_OVER_FLY
+        ):
+            return None
+        return sp_attn_tail(forward_batch)
+
     def self_attn_input_norm(self, stream: torch.Tensor) -> torch.Tensor:
         return self.self_attn.pre_attn_norm(stream).to(torch.bfloat16)
 
@@ -1908,6 +1947,15 @@ def _install_pre_attn_norm(
         has_weight=True,
         zero_centered_gamma=True,
         residual_id=2 * layer.layer_idx + 1,
+    )
+
+
+def _moe_counts_load(moe) -> bool:
+    """Whether the expert-load counters of ``moe`` still feed the first expert placement
+    (``expert_placement.ExpertPlacement``): the last layer's SP shortcuts that stop computing some rows' routing wait
+    until then, so the placement sees every row."""
+    return moe.expert_load is not None and not getattr(
+        moe, "expert_load_placed", False
     )
 
 

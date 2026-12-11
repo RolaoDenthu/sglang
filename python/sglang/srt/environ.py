@@ -2741,6 +2741,15 @@ class Envs:
     # expert output is zero (never read). Off for the forward whenever something reads those rows: input logprobs,
     # hidden-state capture, a DFlash capture of the last layer, position / multi-item scoring.
     SGLANG_ROCM_MUSE_LAST_LAYER_LOGITS_ROWS = EnvBool(True)
+    # SP prefill, gfx1250: when the logits are the last decoder layer's only reader (the LOGITS_ROWS gate above),
+    # that layer stores every token's K/V but attends only each request's trailing 128-row query tile (its rows
+    # from the last multiple of 128 counted from its first extend row) through the Triton Muse extend kernel;
+    # the kept rows are bitwise the full extend's. Only when that Triton kernel serves the batch's full extend
+    # (the FlyDSL gfx1250 extend, SGLANG_ROCM_MUSE_GFX1250_EXTEND_FLY, takes precedence), unless
+    # ..._OVER_FLY=1 runs the tail on the Triton kernel anyway (its rows then differ from the FlyDSL extend's
+    # at rounding level). Both default off until validated.
+    SGLANG_ROCM_MUSE_LAST_LAYER_ATTN_TAIL = EnvBool(False)
+    SGLANG_ROCM_MUSE_LAST_LAYER_ATTN_TAIL_OVER_FLY = EnvBool(False)
     # Ulysses keeps the attention output gate on the token shard: the QKV all-to-all carries only q|k|v and the
     # per-head norm-gate runs after the output all-to-all (same kernel, same values); =0 sends the gate along.
     SGLANG_ROCM_MUSE_ULYSSES_LOCAL_GATE = EnvBool(True)
