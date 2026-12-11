@@ -132,8 +132,8 @@ template <typename IdT>
 struct EmbedGather {
   /// out[r] = table row ids[row0 + r] read from its owner (r < out.shape[0]); zero when the id is
   /// outside [0, vocab).
-  static void run(
-      tvm::ffi::TensorView ids,
+  static void
+  run(tvm::ffi::TensorView ids,
       tvm::ffi::TensorView peer_bases,
       tvm::ffi::TensorView out,
       int64_t row0,

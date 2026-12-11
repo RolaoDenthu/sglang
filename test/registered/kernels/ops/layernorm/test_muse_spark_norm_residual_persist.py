@@ -200,7 +200,7 @@ def test_persistent_matches_torch_reference(
         # of terms the kernel rounds to bf16 like the modules do, so a 1-ulp
         # rounding flip near a cancellation is a real but harmless difference.
         # Those flips must be the stock kernel's flips, elementwise, and rare.
-        tol = 1e-2 + 2 ** -7 * r.abs()
+        tol = 1e-2 + 2**-7 * r.abs()
         bad_got = (g - r).abs() > tol
         bad_stock = (s - r).abs() > tol
         assert torch.equal(bad_got, bad_stock), (
@@ -219,9 +219,7 @@ def test_persistent_grid_and_odd_rows(monkeypatch):
     for rows in (512, 513, 1000, 2047):
         stream, branch = _inputs(rows, rows)
         ref = _stock(fnr, persist, monkeypatch, op, stream, branch, torch.bfloat16)
-        got = _persistent(
-            fnr, persist, monkeypatch, op, stream, branch, torch.bfloat16
-        )
+        got = _persistent(fnr, persist, monkeypatch, op, stream, branch, torch.bfloat16)
         _assert_bitwise(got, ref)
 
 

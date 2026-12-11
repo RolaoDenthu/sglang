@@ -92,7 +92,12 @@ class FusedSpEmbed:
         try:
             keep = [
                 torch.empty((padded, self.hidden), dtype=dtype, device=device)
-                for dtype in (torch.bfloat16, torch.bfloat16, torch.float32, torch.float32)
+                for dtype in (
+                    torch.bfloat16,
+                    torch.bfloat16,
+                    torch.float32,
+                    torch.float32,
+                )
             ]
             del keep
         except torch.OutOfMemoryError:
