@@ -2736,6 +2736,11 @@ class Envs:
     SGLANG_ROCM_MUSE_GFX1250_A8W4 = EnvBool(True)
     SGLANG_ROCM_MUSE_PREFILL_SP = EnvBool(True)
     SGLANG_ROCM_MUSE_PREFILL_ULYSSES = EnvBool(True)
+    # SP prefill: the last decoder layer's BF16 experts run only on the rows the logits read (each request's last
+    # token) with the wide batch's kernel tile, so those rows are bitwise the full computation; the other rows'
+    # expert output is zero (never read). Off for the forward whenever something reads those rows: input logprobs,
+    # hidden-state capture, a DFlash capture of the last layer, position / multi-item scoring.
+    SGLANG_ROCM_MUSE_LAST_LAYER_LOGITS_ROWS = EnvBool(True)
     # Ulysses keeps the attention output gate on the token shard: the QKV all-to-all carries only q|k|v and the
     # per-head norm-gate runs after the output all-to-all (same kernel, same values); =0 sends the gate along.
     SGLANG_ROCM_MUSE_ULYSSES_LOCAL_GATE = EnvBool(True)

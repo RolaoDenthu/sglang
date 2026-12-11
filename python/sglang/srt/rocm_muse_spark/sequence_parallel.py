@@ -12,7 +12,9 @@ Attention and the experts still see every token:
   attention output reduce-scattered. With ``SGLANG_ROCM_MUSE_ULYSSES_PIPELINE`` both all-to-alls run in row chunks
   of the shard on a side stream, each overlapped with the projection of a neighbouring chunk.
 * Experts: the shard's router outputs and expert inputs are all-gathered (as MXFP4 bytes when the a4w4 experts
-  run, since per-row quantization commutes with the gather) and the expert output is reduce-scattered.
+  run, since per-row quantization commutes with the gather) and the expert output is reduce-scattered. The last
+  layer's BF16 experts run only on the rows the logits read (``sp_logits_rows``, each request's last token,
+  ``SGLANG_ROCM_MUSE_LAST_LAYER_LOGITS_ROWS``) and zeros are reduce-scattered for the rest.
 
 Target-verify batches of at least ``VERIFY_SP_MIN_ROWS`` rows (``SGLANG_ROCM_MUSE_VERIFY_SP``) shard the stream the same
 way, so the replicated boundary norms, joint router / pooler and unpooler run on 1/TP of the rows; attention gathers
@@ -25,7 +27,7 @@ from __future__ import annotations
 import functools
 import logging
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import torch
 import torch.distributed as dist
@@ -40,9 +42,13 @@ from sglang.kernels.ops.gemm.fp8_prefill_gemm import (
 )
 from sglang.kernels.ops.gemm.fp8w_small_m_gemm import quantize_weight
 from sglang.srt.environ import envs
+from sglang.srt.layers.dp_attention import is_dp_attention_enabled
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.rocm_muse_spark.mxfp4_moe import _mx_ru_quant
+try:
+    from sglang.srt.rocm_muse_spark.mxfp4_moe import _mx_ru_quant
+except ImportError:  # no aiter (CPU-only hosts / unit tests): the MX gather kernels below are never launched
+    _mx_ru_quant = None
 from sglang.srt.runtime_context import get_parallel
 
 SP_MIN_TOKENS = 2048
@@ -78,6 +84,9 @@ class SPShape:
     num_tokens: int
     padded: int
     verify: bool = False
+    # Gathered rows the logits processor reads (each request's last token) when the last layer's experts may run
+    # on those rows alone (``sp_logits_rows``, SGLANG_ROCM_MUSE_LAST_LAYER_LOGITS_ROWS); None keeps every row.
+    logits_rows: torch.Tensor | None = field(default=None, compare=False)
 
 
 def sp_shape(
@@ -104,6 +113,60 @@ def sp_shape(
     ):
         return None
     return SPShape(num_tokens, padded)
+
+
+def sp_logits_rows(
+    forward_batch: ForwardBatch, capture_last_layer: bool = False
+) -> torch.Tensor | None:
+    """The gathered rows an SP extend's logits processor reads (each request's last token,
+    ``cumsum(extend_seq_lens) - 1`` as ``LogitsProcessor._get_pruned_states`` picks them), or None when anything
+    else reads the last layer's other rows: hidden-state capture (spec decoding), a DFlash capture of the last layer
+    (``capture_last_layer``), input logprobs, position / multi-item scoring, DP attention, graph capture. The
+    refusals mirror ``models/muse_spark.py`` ``MuseSpark1xModel._logits_rows``."""
+    fb = forward_batch
+    capture = fb.capture_hidden_mode
+    if (
+        fb.forward_mode != ForwardMode.EXTEND
+        or fb.extend_seq_lens is None
+        or capture_last_layer
+        or (capture is not None and capture.need_capture())
+        or getattr(fb, "token_indices_to_pool", None) is not None
+        or getattr(fb, "multi_item_delimiter_indices", None) is not None
+        or is_dp_attention_enabled()
+        or (torch.cuda.is_available() and torch.cuda.is_current_stream_capturing())
+    ):
+        return None
+    lens = fb.extend_seq_lens_cpu
+    if not lens or min(lens) <= 0:
+        return None  # every request must own a row of its own
+    if fb.return_logprob:
+        # Input logprobs read rows before a request's last (logits_processor.extend_reads_input_logprobs).
+        starts = fb.extend_logprob_start_lens_cpu
+        if starts is None or any(ln > st for ln, st in zip(lens, starts)):
+            return None
+    return torch.cumsum(fb.extend_seq_lens, dim=0) - 1
+
+
+def sp_gather_rows(shard: torch.Tensor, rows: torch.Tensor) -> torch.Tensor:
+    """Rows ``rows`` (gathered token order) of all ranks' shards: every rank contributes its clamped view of those
+    rows, so one all-gather of ``world x len(rows)`` rows stands in for the all-gather of every row."""
+    group = get_parallel().tp_group
+    n = shard.shape[0]
+    local = shard.index_select(0, (rows - n * group.rank_in_group).clamp(0, n - 1))
+    out = local.new_empty((group.world_size * len(rows), *shard.shape[1:]))
+    group.all_gather_into_tensor(out, local)
+    return out.view(group.world_size, len(rows), *shard.shape[1:])[
+        rows // n, torch.arange(len(rows), device=rows.device)
+    ]
+
+
+def sp_scatter_rows(
+    kept: torch.Tensor, rows: torch.Tensor, padded: int
+) -> torch.Tensor:
+    """``kept`` at ``rows`` of a zero ``[padded, ...]`` tensor (the other rows are never read)."""
+    out = kept.new_zeros((padded, *kept.shape[1:]))
+    out.index_copy_(0, rows, kept)
+    return out
 
 
 def sp_shard(stream: torch.Tensor, sp: SPShape) -> torch.Tensor:
