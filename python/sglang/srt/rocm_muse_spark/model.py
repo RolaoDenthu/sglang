@@ -1911,6 +1911,21 @@ class MuseSpark1xModel(nn.Module):
                 for layer, pre_norm in zip(self.layers, pre_norms)
             ]
 
+    def sp_embeds_shard(self, forward_batch: ForwardBatch, num_tokens: int) -> bool:
+        """Whether ``forward(input_ids, ...)`` (no ``input_embeds``) embeds this rank's token shard itself: a plain
+        SP prefill with a vocab-sharded embedding, where it reduce-scatters the local vocab-shard lookups and
+        norms the shard (the ``elif`` branch of forward). The outer multimodal model
+        (models/muse_spark_omni.py) then passes ``input_ids`` instead of a full-sequence normalized embedding,
+        whose lookup + all-reduce + norm + fp32 cast + shard copy would run on every token."""
+        if (
+            self._ffn_boundaries is None
+            or self.embed_tokens.tp_size <= 1
+            or not mxfp4_moe._is_gfx1250()
+        ):
+            return False
+        sp = sp_shape(forward_batch, num_tokens, self.config.hidden_size * 2)
+        return sp is not None and not sp.verify
+
     def forward(
         self,
         input_ids: torch.Tensor,

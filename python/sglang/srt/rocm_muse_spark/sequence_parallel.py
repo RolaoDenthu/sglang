@@ -109,7 +109,9 @@ def sp_shape(
 def sp_shard(stream: torch.Tensor, sp: SPShape) -> torch.Tensor:
     """This rank's contiguous token shard of ``stream`` (padded to ``sp.padded`` rows)."""
     group = get_parallel().tp_group
-    stream = F.pad(stream, (0, 0, 0, sp.padded - sp.num_tokens))
+    if sp.padded != sp.num_tokens:
+        # (F.pad copies the whole stream even for a zero pad.)
+        stream = F.pad(stream, (0, 0, 0, sp.padded - sp.num_tokens))
     return stream.tensor_split(group.world_size)[group.rank_in_group].contiguous()
 
 
