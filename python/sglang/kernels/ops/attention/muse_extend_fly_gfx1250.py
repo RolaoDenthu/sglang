@@ -107,6 +107,10 @@ from flydsl.expr.rocdl import tdm_ops
 from flydsl.expr.typing import T
 from flydsl.expr.utils.arith import _to_raw as _raw
 
+from sglang.kernels.ops.attention.muse_extend_gfx1250 import (
+    _q_fp8_from_partials_kernel,
+)
+
 # ============================================================================
 # Threadgroup / arch constants
 # ============================================================================
@@ -3546,37 +3550,6 @@ def _kv_store_q_absmax_kernel(
     tl.store(VC + cache, v, mask=(slot >= 0)[:, None])
 
 
-@triton.jit
-def _q_fp8_from_partials_kernel(
-    Q,
-    PART,
-    OUT,
-    DESCALE,
-    n,
-    n_part,
-    q_stride,
-    QW: tl.constexpr,
-    BQW: tl.constexpr,
-    BLOCK_T: tl.constexpr,
-    BP: tl.constexpr,
-):
-    # quantize_q_fp8's per-tensor scale and rounding, from the partial maxima.
-    pid = tl.program_id(0)
-    p = tl.arange(0, BP)
-    amax = tl.max(tl.load(PART + p, mask=p < n_part, other=0.0), axis=0)
-    descale = tl.maximum(amax * (1.0 / 448.0), 1e-12)
-    if pid == 0:
-        tl.store(DESCALE, descale)
-    t = pid * BLOCK_T + tl.arange(0, BLOCK_T)
-    c = tl.arange(0, BQW)
-    mask = (t < n)[:, None] & (c < QW)[None, :]
-    q = tl.load(Q + t[:, None] * q_stride + c[None, :], mask=mask, other=0.0).to(
-        tl.float32
-    )
-    q = tl.math.div_rn(q, descale).to(tl.float8e4nv, fp_downcast_rounding="rtne")
-    tl.store(OUT + t.to(tl.int64)[:, None] * QW + c[None, :], q, mask=mask)
-
-
 def muse_extend_attention_fly_gfx1250(
     q,
     k,
@@ -3648,9 +3621,9 @@ def muse_extend_attention_fly_gfx1250(
         n,
         n_part,
         q.stride(0),
-        QW=qw,
-        BQW=bqw,
-        BLOCK_T=block_t,
+        W=qw,
+        BW=bqw,
+        BLOCK_R=block_t,
         BP=triton.next_power_of_2(n_part),
         num_warps=warps,
     )
