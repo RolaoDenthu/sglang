@@ -2736,6 +2736,11 @@ class Envs:
     SGLANG_ROCM_MUSE_GFX1250_A8W4 = EnvBool(True)
     SGLANG_ROCM_MUSE_PREFILL_SP = EnvBool(True)
     SGLANG_ROCM_MUSE_PREFILL_ULYSSES = EnvBool(True)
+    # gfx1250: the norm-residual boundary kernel (post norm + gated residual + pre norm) as a persistent,
+    # software-pipelined grid (2 programs per CU, the next row's loads in flight while the current row reduces) from
+    # _MIN_ROWS rows; bitwise the one-program-per-row launch at the same config. =0 keeps that launch.
+    SGLANG_ROCM_MUSE_NORM_RESIDUAL_PERSIST = EnvBool(True)
+    SGLANG_ROCM_MUSE_NORM_RESIDUAL_PERSIST_MIN_ROWS = EnvInt(512)
     # Ulysses keeps the attention output gate on the token shard: the QKV all-to-all carries only q|k|v and the
     # per-head norm-gate runs after the output all-to-all (same kernel, same values); =0 sends the gate along.
     SGLANG_ROCM_MUSE_ULYSSES_LOCAL_GATE = EnvBool(True)
