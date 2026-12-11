@@ -84,7 +84,8 @@ class _StubAttn(nn.Module):
     def forward(self, q, k, v, forward_batch, save_kv_cache=True, **kwargs):
         n = q.shape[0]
         qh = q.reshape(n, self.hq, self.d).float()
-        vh = v.reshape(n, self.hk, self.d).float().repeat_interleave(self.hq // self.hk, dim=1)
+        vh = v.reshape(n, self.hk, self.d).float()
+        vh = vh.repeat_interleave(self.hq // self.hk, dim=1)
         return (0.5 * qh + 0.5 * vh).to(torch.bfloat16).reshape(n, self.hq * self.d)
 
 
@@ -114,20 +115,24 @@ def _init_params(model, rank):
     sharded = ("qkv_proj", "o_proj", "embed_tokens", "experts.")
     with torch.no_grad():
         for name, p in model.named_parameters():
-            seed = zlib.crc32(name.encode())  # the same on every rank (hash() is salted per process)
+            # the same on every rank (hash() is salted per process)
+            seed = zlib.crc32(name.encode())
             if any(s in name for s in sharded):
                 seed += 1000003 * (rank + 1)
             gen = torch.Generator(device=p.device).manual_seed(seed)
             if p.dim() >= 2:
-                p.data.copy_(torch.randn(p.shape, device=p.device, generator=gen) * 0.02)
+                scale = 0.02
             else:
-                p.data.copy_(torch.randn(p.shape, device=p.device, generator=gen) * 0.1)
+                scale = 0.1
+            p.data.copy_(torch.randn(p.shape, device=p.device, generator=gen) * scale)
 
 
 @pytest.fixture(scope="module")
 def model(group):
     from sglang.srt.rocm_muse_spark import model as mm
-    from sglang.srt.rocm_muse_spark.layers import MuseSpark1xNormPreservingResidualConnection
+    from sglang.srt.rocm_muse_spark.layers import (
+        MuseSpark1xNormPreservingResidualConnection,
+    )
     from sglang.srt.rocm_muse_spark.sequence_parallel import prepare_ulysses
 
     rank = group.rank_in_group
@@ -141,12 +146,17 @@ def model(group):
         torch.set_default_dtype(default)
     _init_params(m, rank)
     for layer in m.layers:
-        for residual in (layer.post_attention_residual_gate, layer.post_feedforward_residual_gate):
+        for residual in (
+            layer.post_attention_residual_gate,
+            layer.post_feedforward_residual_gate,
+        ):
             if isinstance(residual, MuseSpark1xNormPreservingResidualConnection):
                 residual.precompute_coefficients()
         prepare_ulysses(layer.self_attn, fp8=False)
         attn = layer.self_attn
-        layer.self_attn.attn = _StubAttn(attn.num_heads, attn.num_kv_heads, attn.head_dim)
+        layer.self_attn.attn = _StubAttn(
+            attn.num_heads, attn.num_kv_heads, attn.head_dim
+        )
     assert m.layers[-1].mlp._is_last_layer and not m.layers[0].mlp._is_last_layer
     assert m._ffn_boundaries is not None
     return m
@@ -185,13 +195,17 @@ def _run(model, rows_on: bool):
 
     dev = torch.device("cuda", torch.cuda.current_device())
     ids, positions = _inputs(dev)
-    saved = mm._LAST_LAYER_LOGITS_ROWS, mm._LAST_LAYER_ROWS
-    mm._LAST_LAYER_LOGITS_ROWS, mm._LAST_LAYER_ROWS = True, rows_on
+    saved = mm._LAST_LAYER_LOGITS_ROWS, mm._LAST_LAYER_ROWS, mm._SP_ATTN_TAIL
+    mm._LAST_LAYER_LOGITS_ROWS = True
+    mm._LAST_LAYER_ROWS = rows_on
+    # no attention backend here: the tail (tested on one GPU) stays off whatever the
+    # host env says
+    mm._SP_ATTN_TAIL = False
     try:
         with torch.no_grad():
             out = model(ids, positions, _batch(dev))
     finally:
-        mm._LAST_LAYER_LOGITS_ROWS, mm._LAST_LAYER_ROWS = saved
+        mm._LAST_LAYER_LOGITS_ROWS, mm._LAST_LAYER_ROWS, mm._SP_ATTN_TAIL = saved
     torch.cuda.synchronize()
     return out
 
@@ -218,22 +232,25 @@ def test_last_layer_rows_matches_the_full_layer(group, model):
     keep = torch.zeros(sum(LENS), dtype=torch.bool, device=dev)
     keep[logits_rows] = True
     # only the logits rows are computed; the full run writes every row
-    assert not narrow[~keep].any(), "the narrowed run left non-zero rows outside the logits rows"
+    other_rows = narrow[~keep]
+    assert not other_rows.any(), "non-zero rows outside the logits rows"
     assert full[~keep].abs().sum() > 0
     err = _rel_l2(got, ref)
     bitwise = (got == ref).float().mean().item()
     max_abs = (got.float() - ref.float()).abs().max().item()
     if group.rank_in_group == 0:
         print(
-            f"last-layer rows vs full: rel_l2={err:.3e} bitwise_frac={bitwise:.4f} max|diff|={max_abs:.3e}",
+            f"last-layer rows vs full: rel_l2={err:.3e} bitwise_frac={bitwise:.4f} "
+            f"max|diff|={max_abs:.3e}",
             flush=True,
         )
-    assert err <= REL_L2_BOUND, f"rank {group.rank_in_group}: logits rows differ, rel_l2 {err:.3e}"
+    msg = f"rank {group.rank_in_group}: logits rows differ, rel_l2 {err:.3e}"
+    assert err <= REL_L2_BOUND, msg
     # every rank gathers the same final hidden states
     gathered = [torch.empty_like(got) for _ in range(WORLD)]
     torch.distributed.all_gather(gathered, got, group=group.device_group)
     for r, g in enumerate(gathered):
-        assert torch.equal(g, got), f"rank {r}'s logits rows differ from rank {group.rank_in_group}'s"
+        assert torch.equal(g, got), f"rank {r} differs from rank {group.rank_in_group}"
 
 
 def test_slot_primitives_over_the_group(group):
@@ -251,21 +268,29 @@ def test_slot_primitives_over_the_group(group):
     # the full gathered tensors every rank agrees on, and this rank's shard of them
     gen = torch.Generator(device=dev).manual_seed(5)
     full_x = torch.randn(padded, 64, device=dev, generator=gen).to(torch.bfloat16)
-    full_ids = torch.randint(0, 64, (padded, 8), device=dev, generator=gen).to(torch.int32)
+    full_ids = torch.randint(0, 64, (padded, 8), device=dev, generator=gen)
+    full_ids = full_ids.to(torch.int32)
     full_scores = torch.rand(padded, 8, device=dev, generator=gen)
     my = slice(rank * shard, (rank + 1) * shard)
+
     # slot tensors: the owner's slot holds the row, the other ranks' slots hold junk
     def slot_of(full, junk):
         picked = full[my].index_select(0, slots.local)
-        return torch.where(slots.mine.view(-1, *([1] * (full.dim() - 1))), picked, torch.full_like(picked, junk))
+        mine = slots.mine.view(-1, *([1] * (full.dim() - 1)))
+        return torch.where(mine, picked, torch.full_like(picked, junk))
+
     x, ids, scores = sp.sp_gather_slots(
         [slot_of(full_x, 7.0), slot_of(full_ids, -1), slot_of(full_scores, 99.0)], slots
     )
-    assert torch.equal(x, full_x[rows]) and torch.equal(ids, full_ids[rows]) and torch.equal(scores, full_scores[rows])
+    assert torch.equal(x, full_x[rows])
+    assert torch.equal(ids, full_ids[rows])
+    assert torch.equal(scores, full_scores[rows])
     # the same rows through the shard-based gather of the logits-rows path
     assert torch.equal(x, sp.sp_gather_rows(full_x[my].contiguous(), rows))
-    # fp32 rank-order sum of per-rank partials vs the zero-filled reduce-scatter of the shard rows
-    partial = (torch.randn(len(rows), 64, device=dev, generator=torch.Generator(device=dev).manual_seed(100 + rank)) * 0.5).to(torch.bfloat16)
+    # fp32 rank-order sum of per-rank partials vs the zero-filled reduce-scatter
+    pgen = torch.Generator(device=dev).manual_seed(100 + rank)
+    partial = torch.randn(len(rows), 64, device=dev, generator=pgen) * 0.5
+    partial = partial.to(torch.bfloat16)
     summed = sp.sp_reduce_slots(partial)
     parts = [torch.empty_like(partial) for _ in range(WORLD)]
     torch.distributed.all_gather(parts, partial, group=group.device_group)
@@ -275,8 +300,10 @@ def test_slot_primitives_over_the_group(group):
     assert torch.equal(summed, acc.to(torch.bfloat16))
     rs = sp.sp_reduce_scatter(sp.sp_scatter_rows(partial, rows, padded), padded)
     mine_rs = rs.index_select(0, slots.local)[slots.mine]
-    torch.testing.assert_close(mine_rs.float(), summed[slots.mine].float(), rtol=2e-2, atol=2e-2)
-    # scatter back to the shard: this rank's rows at their local positions, zeros elsewhere
+    torch.testing.assert_close(
+        mine_rs.float(), summed[slots.mine].float(), rtol=2e-2, atol=2e-2
+    )
+    # scatter back to the shard: this rank's rows at their local positions, zeros else
     back = sp.sp_rows_scatter(summed, slots)
     assert back.shape == (shard, 64)
     expect = torch.zeros_like(back)

@@ -2162,8 +2162,7 @@ class AiterAttnBackend(AttentionBackend):
             and not torch.cuda.is_current_stream_capturing()
             and self.serves_trailing_rows(layer)
             and (
-                over_fly
-                or not self.fly_serves_extend(layer, forward_batch, num_tokens)
+                over_fly or not self.fly_serves_extend(layer, forward_batch, num_tokens)
             )
         )
 
@@ -2203,9 +2202,7 @@ class AiterAttnBackend(AttentionBackend):
         k_cache, v_cache = self.kv_layers.read(layer.layer_id).kv()
         q_u = _unified_extend_q(q, layer.tp_q_head_num, layer.qk_head_dim)
         # The scale of every token's query, then the kept rows of its FP8 form (index_select on the bytes).
-        q8, q_descale = quantize_q_fp8(
-            q_u.view(q_u.shape[0], -1), layer.tp_q_head_num
-        )
+        q8, q_descale = quantize_q_fp8(q_u.view(q_u.shape[0], -1), layer.tp_q_head_num)
         q8 = q8.view(torch.uint8).index_select(0, rows).view(q8.dtype)
         k_paged = k_cache.view(
             -1, self.page_size, layer.tp_k_head_num, layer.qk_head_dim

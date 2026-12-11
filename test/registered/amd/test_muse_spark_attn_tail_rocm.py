@@ -29,7 +29,9 @@ def _gfx1250() -> bool:
     try:
         from sglang.srt.utils import is_gfx1250_supported
 
-        return bool(torch.cuda.is_available() and torch.version.hip and is_gfx1250_supported())
+        return bool(
+            torch.cuda.is_available() and torch.version.hip and is_gfx1250_supported()
+        )
     except Exception:
         return False
 
@@ -56,7 +58,9 @@ def _layer(sliding_window_size=-1):
     )
 
 
-@unittest.skipUnless(_gfx1250(), "requires a gfx1250 ROCm GPU (the Triton Muse extend kernel)")
+@unittest.skipUnless(
+    _gfx1250(), "requires a gfx1250 ROCm GPU (the Triton Muse extend kernel)"
+)
 class TestMuseSparkAttnTailRocm(CustomTestCase):
     @classmethod
     def setUpClass(cls):
@@ -78,9 +82,14 @@ class TestMuseSparkAttnTailRocm(CustomTestCase):
         gen = torch.Generator(device="cuda").manual_seed(7)
         width = HQ * D + 2 * HK * D
         # q | k | v as one row-strided projection output, like the model's split
-        cls.qkv = torch.randn(cls.tokens, width, device=cls.dev, generator=gen).to(torch.bfloat16)
-        cls.prefix_k = torch.randn(cls.num_slots, HK, D, device=cls.dev, generator=gen).to(torch.bfloat16)
-        cls.prefix_v = torch.randn(cls.num_slots, HK, D, device=cls.dev, generator=gen).to(torch.bfloat16)
+
+        def randn(*shape):
+            t = torch.randn(*shape, device=cls.dev, generator=gen)
+            return t.to(torch.bfloat16)
+
+        cls.qkv = randn(cls.tokens, width)
+        cls.prefix_k = randn(cls.num_slots, HK, D)
+        cls.prefix_v = randn(cls.num_slots, HK, D)
 
     def _backend(self, fly=False):
         ab = self.ab
@@ -104,28 +113,43 @@ class TestMuseSparkAttnTailRocm(CustomTestCase):
         b._muse_extend_fp8_logged = True
         b.k_scale = torch.full((1,), 0.05, dtype=torch.float32, device=self.dev)
         b.v_scale = torch.full((1,), 0.05, dtype=torch.float32, device=self.dev)
-        k_cache = torch.zeros(self.num_slots, HK, D, dtype=ab.fp8_dtype, device=self.dev)
+        k_cache = torch.zeros(
+            self.num_slots, HK, D, dtype=ab.fp8_dtype, device=self.dev
+        )
         v_cache = torch.zeros_like(k_cache)
         # cached prefixes already in the FP8 cache
-        for s, (n, p) in zip(self.bases, zip(LENS, PREFIXES)):
+        for s, p in zip(self.bases, PREFIXES):
             if p:
-                k_cache[s : s + p] = (self.prefix_k[s : s + p].float() / b.k_scale).to(ab.fp8_dtype)
-                v_cache[s : s + p] = (self.prefix_v[s : s + p].float() / b.v_scale).to(ab.fp8_dtype)
-        b.kv_layers = SimpleNamespace(
-            read=lambda layer_id: SimpleNamespace(kv=lambda: (k_cache, v_cache))
+                pk = self.prefix_k[s : s + p].float() / b.k_scale
+                pv = self.prefix_v[s : s + p].float() / b.v_scale
+                k_cache[s : s + p] = pk.to(ab.fp8_dtype)
+                v_cache[s : s + p] = pv.to(ab.fp8_dtype)
+        # ``kv_layers`` is a read-only property over ``token_to_kv_pool.layer_router``: fake the pool.
+        layer = SimpleNamespace(kv=lambda: (k_cache, v_cache))
+        b.token_to_kv_pool = SimpleNamespace(
+            layer_router=SimpleNamespace(read=lambda layer_id, part=None: layer)
         )
         b.swa_kv_pool = SimpleNamespace(
-            full_to_swa_index_mapping=torch.arange(self.num_slots, dtype=torch.int64, device=self.dev)
+            full_to_swa_index_mapping=torch.arange(
+                self.num_slots, dtype=torch.int64, device=self.dev
+            )
         )
         max_ctx = max(self.seq_lens)
-        req_to_token = torch.zeros(len(LENS), max_ctx, dtype=torch.int32, device=self.dev)
+        req_to_token = torch.zeros(
+            len(LENS), max_ctx, dtype=torch.int32, device=self.dev
+        )
         for r, (s, total) in enumerate(zip(self.bases, self.seq_lens)):
-            req_to_token[r, :total] = torch.arange(s, s + total, dtype=torch.int32, device=self.dev)
+            req_to_token[r, :total] = torch.arange(
+                s, s + total, dtype=torch.int32, device=self.dev
+            )
         b.req_to_token = req_to_token
         b.forward_metadata = SimpleNamespace(
-            max_q_len=max(LENS), qo_indptr=None, kv_indices=None, swa_page_table=None,
+            max_q_len=max(LENS),
+            qo_indptr=None,
+            kv_indices=None,
+            swa_page_table=None,
             batch_max_kv_len=max_ctx,
-        )  # fmt: skip
+        )
         return b, k_cache, v_cache
 
     def _batch(self):
@@ -145,7 +169,9 @@ class TestMuseSparkAttnTailRocm(CustomTestCase):
             attn_cp_metadata=None,
             seq_lens=torch.tensor(self.seq_lens, dtype=torch.int64, device=self.dev),
             seq_lens_cpu=torch.tensor(self.seq_lens, dtype=torch.int64),
-            req_pool_indices=torch.arange(len(LENS), dtype=torch.int64, device=self.dev),
+            req_pool_indices=torch.arange(
+                len(LENS), dtype=torch.int64, device=self.dev
+            ),
             extend_seq_lens=torch.tensor(LENS, dtype=torch.int64, device=self.dev),
             extend_seq_lens_cpu=list(LENS),
             extend_prefix_lens_cpu=list(PREFIXES),
@@ -168,7 +194,9 @@ class TestMuseSparkAttnTailRocm(CustomTestCase):
         window = (-1, -1)
         if layer.sliding_window_size > -1:
             window = (layer.sliding_window_size, -1)
-        out = b._forward_extend_unified(q, layer, fb, fb.batch_size + 1, window, None, b.k_scale, b.v_scale)
+        out = b._forward_extend_unified(
+            q, layer, fb, fb.batch_size + 1, window, None, b.k_scale, b.v_scale
+        )
         return out, k_cache, v_cache
 
     def _tail(self, layer):
@@ -185,17 +213,25 @@ class TestMuseSparkAttnTailRocm(CustomTestCase):
     def _check_layer(self, layer):
         full, k_full, v_full = self._full(layer)
         kept, rows, k_tail, v_tail = self._tail(layer)
-        self.assertEqual(rows.tolist(), [*range(256, 300), *range(300, 428), *range(428, 433), 689])
+        self.assertEqual(
+            rows.tolist(), [*range(256, 300), *range(300, 428), *range(428, 433), 689]
+        )
         self.assertEqual(kept.shape, (len(rows), HQ * D))
         self.assertTrue(torch.isfinite(full).all())
         self.assertTrue(torch.isfinite(kept).all())
-        self.assertTrue(torch.equal(k_full.view(torch.uint8), k_tail.view(torch.uint8)), "K cache differs")
-        self.assertTrue(torch.equal(v_full.view(torch.uint8), v_tail.view(torch.uint8)), "V cache differs")
+        k_full, v_full = k_full.view(torch.uint8), v_full.view(torch.uint8)
+        k_tail, v_tail = k_tail.view(torch.uint8), v_tail.view(torch.uint8)
+        self.assertTrue(torch.equal(k_full, k_tail), "K cache differs")
+        self.assertTrue(torch.equal(v_full, v_tail), "V cache differs")
         # the extend's K/V landed in the cache (not still zero)
-        self.assertGreater(k_full.view(torch.uint8)[self._batch().out_cache_loc].count_nonzero().item(), 0)
+        written = k_full[self._batch().out_cache_loc]
+        self.assertGreater(written.count_nonzero().item(), 0)
         ref = full.index_select(0, rows)
         diff = (ref.float() - kept.float()).abs().max().item()
-        self.assertTrue(torch.equal(ref, kept), f"kept rows differ from the full extend, max |diff| {diff}")
+        self.assertTrue(
+            torch.equal(ref, kept),
+            f"kept rows differ from the full extend, max |diff| {diff}",
+        )
 
     def test_full_layer_bitwise(self):
         self._check_layer(_layer(-1))
@@ -213,12 +249,15 @@ class TestMuseSparkAttnTailRocm(CustomTestCase):
         self.assertTrue(b.can_attend_trailing_rows(layer, fb, self.tokens))
         # the FlyDSL kernel serves a prefix-free extend: refused unless over_fly
         b_fly, _, _ = self._backend(fly=True)
-        self.assertFalse(b_fly.fly_serves_extend(layer, fb, self.tokens))  # this batch has cached prefixes
+        # this batch has cached prefixes: not the FlyDSL kernel's
+        self.assertFalse(b_fly.fly_serves_extend(layer, fb, self.tokens))
         fb0 = self._batch()
         fb0.extend_prefix_lens_cpu = [0] * len(LENS)
         self.assertTrue(b_fly.fly_serves_extend(layer, fb0, self.tokens))
         self.assertFalse(b_fly.can_attend_trailing_rows(layer, fb0, self.tokens))
-        self.assertTrue(b_fly.can_attend_trailing_rows(layer, fb0, self.tokens, over_fly=True))
+        self.assertTrue(
+            b_fly.can_attend_trailing_rows(layer, fb0, self.tokens, over_fly=True)
+        )
         self.assertTrue(b.can_attend_trailing_rows(layer, fb0, self.tokens))
         # refusals
         self.assertFalse(b.can_attend_trailing_rows(layer, fb, 255))
@@ -242,7 +281,7 @@ class TestMuseSparkAttnTailRocm(CustomTestCase):
         self.assertFalse(b.serves_trailing_rows(layer))
 
         class Sub(self.ab.AiterAttnBackend):
-            def forward_extend(self, *a, **k):  # another kernel would run the full extend
+            def forward_extend(self, *a, **k):  # another kernel runs the full extend
                 return None
 
         sub = object.__new__(Sub)

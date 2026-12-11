@@ -87,6 +87,7 @@ from sglang.srt.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.rocm_muse_spark import (
     finalize_allreduce,
@@ -115,6 +116,8 @@ from sglang.srt.rocm_muse_spark.sequence_parallel import (
     SpLastRows,
     SPShape,
     prepare_ulysses,
+    sp_attend,
+    sp_attn_tail,
     sp_gather,
     sp_gather_routed,
     sp_gather_routed_mx,
@@ -126,8 +129,6 @@ from sglang.srt.rocm_muse_spark.sequence_parallel import (
     sp_reduce_scatter,
     sp_reduce_scatter_pushed,
     sp_reduce_slots,
-    sp_attend,
-    sp_attn_tail,
     sp_rows_scatter,
     sp_scatter_rows,
     sp_shape,
@@ -136,7 +137,6 @@ from sglang.srt.rocm_muse_spark.sequence_parallel import (
     ulysses_enabled,
     ulysses_prepared,
 )
-from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.runtime_context import get_context, get_exec, get_parallel
 
 logger = logging.getLogger(__name__)
@@ -1337,7 +1337,11 @@ class MuseSpark1xMoE(nn.Module):
             if logits_rows is not None:
                 # Last layer (SGLANG_ROCM_MUSE_LAST_LAYER_LOGITS_ROWS): only the rows the logits read are gathered
                 # and run, the other rows reduce-scatter zeros; the load counter still sees every row.
-                if _moe_counts_load(self):
+                if self.expert_load is not None and (
+                    not _SP_ATTN_TAIL or _moe_counts_load(self)
+                ):
+                    # With the attention tail the other rows' routing is garbage once the tail may run
+                    # (after the first placement); without it every row counts, as before.
                     ids = sp_gather(topk_ids, rows).view(-1)
                     self.expert_load.index_add_(
                         0, ids, torch.ones_like(ids, dtype=torch.int32)
@@ -1574,7 +1578,8 @@ class MuseSpark1xMoE(nn.Module):
         topk_scores, topk_ids, expert_input, quantized = self.route(hidden_states)
         if quantized is not None:
             raise RuntimeError(
-                "SGLANG_ROCM_MUSE_LAST_LAYER_ROWS: the last layer's experts quantize their input"
+                "SGLANG_ROCM_MUSE_LAST_LAYER_ROWS: the last layer's experts quantize "
+                "their input"
             )
         expert_input, topk_ids, topk_scores = sp_gather_slots(
             [expert_input, topk_ids, topk_scores], sp_rows
@@ -1951,12 +1956,31 @@ class MuseSpark1xDecoderLayer(nn.Module):
             and not _moe_counts_load(self.mlp)
         ):
             return None
-        can_attend = getattr(get_attn_backend(), "can_attend_trailing_rows", None)
+        backend = get_attn_backend()
+        can_attend = getattr(backend, "can_attend_trailing_rows", None)
         if can_attend is None or not can_attend(
-            self.self_attn.attn, forward_batch, sp.num_tokens, over_fly=_SP_ATTN_TAIL_OVER_FLY
+            self.self_attn.attn,
+            forward_batch,
+            sp.num_tokens,
+            over_fly=_SP_ATTN_TAIL_OVER_FLY,
         ):
             return None
-        return sp_attn_tail(forward_batch)
+        tail = sp_attn_tail(forward_batch)
+        if tail is not None and not getattr(self, "_sp_attn_tail_logged", False):
+            self._sp_attn_tail_logged = True
+            over_fly = backend.fly_serves_extend(
+                self.self_attn.attn, forward_batch, sp.num_tokens
+            )
+            logger.info(
+                "Muse SP last-layer attention tail engaged (layer %d): %d tokens, "
+                "%d kept query rows of %d requests%s",
+                self.layer_idx,
+                sp.num_tokens,
+                tail[0].shape[0],
+                tail[1].shape[0] - 1,
+                " (over the FlyDSL extend: ..._ATTN_TAIL_OVER_FLY)" if over_fly else "",
+            )
+        return tail
 
     def _sp_last_rows(
         self, sp: SPShape | None, ffn_boundary: FusedPostNormResidualPreNorm | None
@@ -1983,6 +2007,16 @@ class MuseSpark1xDecoderLayer(nn.Module):
             is None
         ):
             return None
+        if not getattr(self, "_sp_last_rows_logged", False):
+            self._sp_last_rows_logged = True
+            logger.info(
+                "Muse SP last layer on the logits rows engaged (layer %d): %d tokens, "
+                "%d logits rows, %d shard rows per rank",
+                self.layer_idx,
+                sp.num_tokens,
+                sp.logits_rows.shape[0],
+                sp.padded // get_parallel().tp_group.world_size,
+            )
         return sp_last_rows(sp)
 
     def self_attn_input_norm(self, stream: torch.Tensor) -> torch.Tensor:
@@ -2042,9 +2076,7 @@ def _moe_counts_load(moe) -> bool:
     """Whether the expert-load counters of ``moe`` still feed the first expert placement
     (``expert_placement.ExpertPlacement``): the last layer's SP shortcuts that stop computing some rows' routing wait
     until then, so the placement sees every row."""
-    return moe.expert_load is not None and not getattr(
-        moe, "expert_load_placed", False
-    )
+    return moe.expert_load is not None and not getattr(moe, "expert_load_placed", False)
 
 
 def _bind_last_layer(model) -> None:

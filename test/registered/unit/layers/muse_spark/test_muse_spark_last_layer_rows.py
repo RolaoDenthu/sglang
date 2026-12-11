@@ -35,12 +35,16 @@ class _FakeGroup:
 
 
 def _shape(logits_rows):
-    return sp.SPShape(WORLD * SHARD - 1, WORLD * SHARD, logits_rows=torch.tensor(logits_rows))
+    return sp.SPShape(
+        WORLD * SHARD - 1, WORLD * SHARD, logits_rows=torch.tensor(logits_rows)
+    )
 
 
 def _with_group(rank, contributions=None):
     group = _FakeGroup(rank, contributions)
-    return patch.object(sp, "get_parallel", return_value=SimpleNamespace(tp_group=group))
+    return patch.object(
+        sp, "get_parallel", return_value=SimpleNamespace(tp_group=group)
+    )
 
 
 class TestMuseSparkLastLayerRows(CustomTestCase):
@@ -54,13 +58,18 @@ class TestMuseSparkLastLayerRows(CustomTestCase):
                 self.assertTrue(torch.equal(slots.logits_rows, torch.tensor(rows)))
                 expect_mine = [r // SHARD == rank for r in rows]
                 self.assertEqual(slots.mine.tolist(), expect_mine)
-                expect_local = [r - rank * SHARD if m else 0 for r, m in zip(rows, expect_mine)]
+                expect_local = [
+                    r - rank * SHARD if m else 0 for r, m in zip(rows, expect_mine)
+                ]
                 self.assertEqual(slots.local.tolist(), expect_local)
-                self.assertTrue((slots.local >= 0).all() and (slots.local < SHARD).all())
+                self.assertTrue((slots.local >= 0).all())
+                self.assertTrue((slots.local < SHARD).all())
 
     def test_scatter_puts_slots_on_the_shard_and_drops_placeholders(self):
         rows = [4, 5, 13, 19]
-        vals = torch.tensor([[1.0, 10.0], [2.0, 20.0], [3.0, 30.0], [4.0, 40.0]], dtype=torch.bfloat16)
+        vals = torch.tensor(
+            [[1.0, 10.0], [2.0, 20.0], [3.0, 30.0], [4.0, 40.0]], dtype=torch.bfloat16
+        )
         for rank in range(WORLD):
             with _with_group(rank):
                 slots = sp.sp_last_rows(_shape(rows))
@@ -77,10 +86,12 @@ class TestMuseSparkLastLayerRows(CustomTestCase):
     def test_gather_slots_picks_each_row_from_its_owner(self):
         rows = [4, 5, 13, 19]
         n = len(rows)
-        # every rank's slot tensors: the owner's slot holds the true row (value = row id), the others hold junk
-        truth_x = torch.arange(n, dtype=torch.float32).view(n, 1) * 100 + torch.tensor(rows).view(n, 1).float()
-        truth_x = torch.cat([truth_x, -truth_x], dim=1).to(torch.bfloat16)  # [n, 2] bf16
-        truth_ids = (torch.tensor(rows).view(n, 1) * 8 + torch.arange(8)).to(torch.int32)  # [n, 8]
+        # every rank's slot tensors: the owner's slot holds the true row (value = row id),
+        # the others hold junk
+        rows_t = torch.tensor(rows).view(n, 1)
+        truth_x = torch.arange(n, dtype=torch.float32).view(n, 1) * 100 + rows_t.float()
+        truth_x = torch.cat([truth_x, -truth_x], dim=1).to(torch.bfloat16)  # [n, 2]
+        truth_ids = (rows_t * 8 + torch.arange(8)).to(torch.int32)  # [n, 8]
         truth_scores = torch.arange(n * 3, dtype=torch.float32).view(n, 3) / 7
         per_rank = []
         for rank in range(WORLD):
@@ -91,16 +102,23 @@ class TestMuseSparkLastLayerRows(CustomTestCase):
                 [
                     torch.where(keep, truth_x, torch.full_like(truth_x, 7.0)),
                     torch.where(keep, truth_ids, torch.full_like(truth_ids, -1)),
-                    torch.where(keep, truth_scores, torch.full_like(truth_scores, 99.0)),
+                    torch.where(
+                        keep, truth_scores, torch.full_like(truth_scores, 99.0)
+                    ),
                 ]
             )
         for rank in range(WORLD):
             with _with_group(rank):
                 slots = sp.sp_last_rows(_shape(rows))
-                # what each other rank would pass to the all-gather: its packed bytes as bf16 words
+                # what each other rank would pass to the all-gather: its packed bytes as
+                # bf16 words
                 packed = [
                     torch.cat(
-                        [t.contiguous().view(n, -1).view(torch.uint8) for t in per_rank[r]], dim=1
+                        [
+                            t.contiguous().view(n, -1).view(torch.uint8)
+                            for t in per_rank[r]
+                        ],
+                        dim=1,
                     ).view(torch.bfloat16)
                     for r in range(WORLD)
                 ]
@@ -110,12 +128,17 @@ class TestMuseSparkLastLayerRows(CustomTestCase):
                 self.assertTrue(torch.equal(x, truth_x))
                 self.assertTrue(torch.equal(ids, truth_ids))
                 self.assertTrue(torch.equal(scores, truth_scores))
-                self.assertEqual((x.dtype, ids.dtype, scores.dtype), (torch.bfloat16, torch.int32, torch.float32))
+                self.assertEqual(
+                    (x.dtype, ids.dtype, scores.dtype),
+                    (torch.bfloat16, torch.int32, torch.float32),
+                )
 
     def test_reduce_slots_sums_in_fp32_rank_order(self):
         n, h = 3, 4
         gen = torch.Generator().manual_seed(0)
-        partials = [torch.randn(n, h, generator=gen).to(torch.bfloat16) for _ in range(WORLD)]
+        partials = [
+            torch.randn(n, h, generator=gen).to(torch.bfloat16) for _ in range(WORLD)
+        ]
         acc = partials[0].float()
         for r in range(1, WORLD):
             acc = acc + partials[r].float()
@@ -125,8 +148,7 @@ class TestMuseSparkLastLayerRows(CustomTestCase):
                 out = sp.sp_reduce_slots(partials[rank])
             with self.subTest(rank=rank):
                 self.assertTrue(torch.equal(out, expect))
-        # the sum differs from a bf16 reduce-scatter's per-step rounding only by rounding: the fp32 reference is
-        # exact to one bf16 rounding
+        # the fp32 reference is exact to one bf16 rounding
         self.assertTrue(torch.allclose(out.float(), acc, rtol=1e-2, atol=1e-2))
 
     def test_spshape_rows_do_not_change_equality(self):

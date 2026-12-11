@@ -43,13 +43,15 @@ class TestMuseSparkAttnTailRows(CustomTestCase):
         self.assertEqual(cu[-1], len(rows))
         self.assertEqual(rows, sorted(rows))
         self.assertEqual(len(set(rows)), len(rows))
-        # every kept range starts on a tile (hence BLOCK_Q) boundary from its request's first row
+        # every kept range starts on a tile (hence BLOCK_Q) boundary from its request's
+        # first row
         start = 0
         for n, a, b in zip(lens, cu, cu[1:]):
             first = rows[a] - start
             self.assertEqual(first % TILE, 0)
             self.assertEqual(first % BLOCK_Q, 0)
-            self.assertEqual(rows[b - 1], start + n - 1)  # the request's last row is kept
+            # the request's last row is kept
+            self.assertEqual(rows[b - 1], start + n - 1)
             start += n
 
     def test_short_requests_keep_everything(self):
@@ -117,7 +119,9 @@ class TestMuseSparkAttnTailRows(CustomTestCase):
 
         q = torch.arange(7, dtype=torch.float32).view(7, 1).expand(7, 3).contiguous()
         with unittest.mock.patch.object(sp, "get_attn_backend", return_value=Backend()):
-            out = sp.sp_attend(None, q, None, None, None, (rows, cu), save_kv_cache=False)
+            out = sp.sp_attend(
+                None, q, None, None, None, (rows, cu), save_kv_cache=False
+            )
         self.assertIs(seen["rows"], rows)
         self.assertIs(seen["cu"], cu)
         self.assertFalse(seen["kv"])
