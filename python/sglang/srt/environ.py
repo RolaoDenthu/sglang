@@ -772,6 +772,11 @@ class Envs:
     # "legacy" (rectangular grid, max_extend_len-shaped).
     # Internal/testing only - users should not need to change this.
     SGLANG_PREFILL_TILE_BUDGET_MODE = EnvStr("compact")
+    # Charge the chunked-prefill compute budget in raw tokens rather than
+    # page-rounded ones, so a batch that fits the chunk exactly runs as one
+    # forward (_use_exact_chunk_fill). Unset: on for gfx95 and gfx1250, off
+    # elsewhere; 1 / 0 forces it either way.
+    SGLANG_EXACT_CHUNK_FILL = EnvBool(None)
     SGLANG_PREFILL_DELAYER_MAX_PREFILL_BS_WINDOW_SIZE = EnvInt(16)
     # UniBoost: estimated prefill cost per uncached prompt token, in microseconds.
     SGLANG_UNIBOOST_ALPHA_US_PER_TOKEN = EnvFloat(64.0)

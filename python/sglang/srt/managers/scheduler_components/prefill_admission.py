@@ -17,7 +17,7 @@ from sglang.srt.runtime_context import (
     mamba_cache_chunk_size,
     mamba_checkpoint_grid,
 )
-from sglang.srt.utils import is_gfx95_supported, is_hip
+from sglang.srt.utils import is_gfx95_supported, is_gfx1250_supported, is_hip
 
 logger = logging.getLogger(__name__)
 
@@ -84,14 +84,20 @@ CLIP_MAX_NEW_TOKENS = envs.SGLANG_CLIP_MAX_NEW_TOKENS_ESTIMATION.get()
 
 @lru_cache(maxsize=1)
 def _use_exact_chunk_fill() -> bool:
-    """Whether to charge the chunked-prefill compute budget in tokens (gfx95 only).
+    """Whether to charge the chunked-prefill compute budget in tokens.
 
-    Gated on gfx95 because that is where the win is: the aiter absorb bmm picks
-    its EVEN_MN specialization from M % BLOCK_SIZE_M, so a short batch costs 2x
-    on that kernel, against 1% for the hipBLASLt GEMMs that just run one extra
-    partial tile.
+    On by default on gfx95 and gfx1250, where the win is; SGLANG_EXACT_CHUNK_FILL
+    forces it on or off anywhere. On gfx95 the aiter absorb bmm picks its EVEN_MN
+    specialization from M % BLOCK_SIZE_M, so a short batch costs 2x on that
+    kernel, against 1% for the hipBLASLt GEMMs that just run one extra partial
+    tile. On gfx1250 (Muse Spark) a page-rounded budget leaves a tail forward
+    behind: 3 x 5461 tokens become 16298 + 85, and the 85-token forward is
+    host-bound (tens of ms); exact fill runs them as one 16383-token forward.
     """
-    return is_gfx95_supported()
+    forced = envs.SGLANG_EXACT_CHUNK_FILL.get()
+    if forced is not None:
+        return forced
+    return is_gfx95_supported() or is_gfx1250_supported()
 
 
 IGNORE_EOS_RESERVE_TOKENS = 1

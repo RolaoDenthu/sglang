@@ -17,6 +17,7 @@ from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.prefill_admission import (
     AddReqResult,
     PrefillAdder,
+    _use_exact_chunk_fill,
 )
 from sglang.srt.mem_cache import prefill_budget
 from sglang.srt.mem_cache.allocator.swa import (
@@ -986,6 +987,88 @@ class TestFixedPoolStateSlotBudget(CustomTestCase):
         budget.reserve(8, 4, state_slots=1)
         cache.evict_for_alloc = lambda demand: None
         self.assertFalse(budget.prepare_state_slots(1))
+
+
+class TestExactChunkFill(CustomTestCase):
+    """Exact chunk fill: gfx95 / gfx1250 by default, SGLANG_EXACT_CHUNK_FILL
+    forces it, and under it a chunk takes unaligned prompts to the token."""
+
+    _MOD = "sglang.srt.managers.scheduler_components.prefill_admission"
+
+    def test_gate_arch_and_env(self):
+        for gfx95, gfx1250, forced, expected in (
+            (False, False, None, False),
+            (True, False, None, True),
+            (False, True, None, True),
+            (False, False, True, True),
+            (True, True, False, False),
+        ):
+            with (
+                self.subTest(gfx95=gfx95, gfx1250=gfx1250, forced=forced),
+                patch(f"{self._MOD}.is_gfx95_supported", return_value=gfx95),
+                patch(f"{self._MOD}.is_gfx1250_supported", return_value=gfx1250),
+                envs.SGLANG_EXACT_CHUNK_FILL.override(forced),
+            ):
+                # The lru_cache would pin the first answer; read the body.
+                self.assertEqual(_use_exact_chunk_fill.__wrapped__(), expected)
+
+    def test_unaligned_prompts_fill_the_chunk_to_the_token(self):
+        """Three 5-token prompts in a 15-token chunk of 4-token pages: exact fill
+        runs them whole in one batch (the 3 x 5461 -> 16383 case scaled down);
+        the page-rounded budget charges 8 each and cuts the second prompt."""
+        page, prompt, count = 4, 5, 3
+
+        def request(rid):
+            req = Req(
+                rid, None, array("q", [1] * prompt), SamplingParams(max_new_tokens=2)
+            )
+            req.refresh_fill_ids()
+            return req
+
+        for exact in (True, False):
+            with (
+                self.subTest(exact=exact),
+                patch(f"{self._MOD}._use_exact_chunk_fill", return_value=exact),
+            ):
+                allocator = _shared_allocator(page_size=page, pool_tokens=256)
+                cache = SimpleNamespace(
+                    **vars(_cache()),
+                    supports_mamba=lambda: False,
+                    lock=lambda node: None,
+                    unlock=lambda lock: None,
+                    finish_storage_prefetch_admission=lambda *args, **kwargs: None,
+                )
+                adder = PrefillAdder(
+                    page_size=page,
+                    tree_cache=cache,
+                    token_to_kv_pool_allocator=allocator,
+                    running_batch=SimpleNamespace(reqs=[]),
+                    new_token_ratio=1.0,
+                    rem_input_tokens=1024,
+                    rem_chunk_tokens=prompt * count,
+                )
+                self.assertEqual(adder.exact_chunk_fill, exact)
+                reqs = [request(f"r{i}") for i in range(count)]
+                results = [
+                    adder.add_one_req(
+                        req,
+                        has_chunked_req=adder.new_chunked_req is not None,
+                        truncation_align_size=None,
+                    )
+                    for req in reqs
+                ]
+                if exact:
+                    self.assertEqual(adder.can_run_list, reqs)
+                    self.assertEqual([req.extend_end for req in reqs], [prompt] * 3)
+                    self.assertIsNone(adder.new_chunked_req)
+                    self.assertEqual(adder.rem_chunk_tokens, 0)
+                else:
+                    self.assertEqual(adder.can_run_list, reqs[:2])
+                    self.assertEqual(reqs[0].extend_end, prompt)
+                    # 15 - 8 = 7 tokens left, cut down to the 4-token page.
+                    self.assertIs(adder.new_chunked_req, reqs[1])
+                    self.assertEqual(reqs[1].extend_end, page)
+                    self.assertEqual(results[2], AddReqResult.OTHER)
 
 
 if __name__ == "__main__":
