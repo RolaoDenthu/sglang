@@ -2740,6 +2740,9 @@ class Envs:
     # gfx1250: every Quark MXFP4 expert batch on aiter's A8W4 TDM fused MoE (FP8 activations).
     SGLANG_ROCM_MUSE_GFX1250_A8W4 = EnvBool(True)
     SGLANG_ROCM_MUSE_PREFILL_SP = EnvBool(True)
+    # Token cutoff of a sequence-parallel EXTEND forward; a shorter batch runs replicated under TP. The eager TP path
+    # is 20-25 ms slower than SP at 1024 tokens on gfx1250, so a recipe may lower this to 1024.
+    SGLANG_ROCM_MUSE_SP_MIN_TOKENS = EnvInt(2048)
     SGLANG_ROCM_MUSE_PREFILL_ULYSSES = EnvBool(True)
     # Ulysses keeps the attention output gate on the token shard: the QKV all-to-all carries only q|k|v and the
     # per-head norm-gate runs after the output all-to-all (same kernel, same values); =0 sends the gate along.
