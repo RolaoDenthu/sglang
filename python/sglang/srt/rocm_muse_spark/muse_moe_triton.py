@@ -779,7 +779,8 @@ def muse_moe_triton(
     has_norm: bool = True,  # False -> plain weighted sum (no per-expert RMSNorm)
     w13_scale: torch.Tensor | None = None,  # MXFP4: [E_local, 2I, K//32] uint8 e8m0
     w2_scale: torch.Tensor | None = None,  # MXFP4: [E_local, H, I//32] uint8 e8m0
-    tile_rows: int | None = None,  # pick the tile and K split as for this many rows (see below)
+    tile_rows: int
+    | None = None,  # pick the tile and K split as for this many rows (see below)
 ) -> torch.Tensor:
     """``tile_rows``: a row subset of a wider batch run with that batch's tile and K split (no decode split-K),
     so each of its rows comes out bitwise the row of the wider run."""
